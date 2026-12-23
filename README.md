@@ -106,6 +106,55 @@ Notas importantes sobre leitura:
 - `limit(0)` é preservado em `exists()` (`false`) e `fetchOne()` (`null`).
 - Aliases de tabela (`$db->table('users', 'u')`) são suportados apenas em `SELECT` (incluindo `JOIN`s). Tentar chamar `insert()`, `update()` ou `delete()` em um handle com alias lança `UnsupportedOperationException`.
 
+### Subconsultas, tabelas derivadas e janelas
+
+Para buscar os dois primeiros resultados por participante, atribua posições na consulta interna e filtre na consulta externa. O segundo critério de ordenação resolve empates.
+
+```php
+use ON\Database\Query\Condition\ExistsCondition;
+use ON\Database\Query\Expr;
+use ON\Database\Query\Expression\WindowExpr;
+
+$scores = $db->table('scores', 's');
+$rank = new WindowExpr('ROW_NUMBER', [$scores->owner_id], [
+    $scores->points->desc(),
+    $scores->id->asc(),
+]);
+$ranked = $scores->select($scores->id, $scores->owner_id, $rank->as('position'));
+$rows = $ranked->asSource('page')
+    ->where(Expr::column('position')->lte(2))
+    ->orderBy('owner_id', 'position')
+    ->fetchAll();
+
+$users = $db->table('users', 'u');
+$entries = $scores->select($scores->id)->where($scores->owner_id->eq($users->id));
+$participants = $users->select($users->id)->where(new ExistsCondition($entries));
+```
+
+`asSource()` exige um alias e copia a consulta interna. O prefixo da conexão se aplica às tabelas físicas. O alias da derivada permanece intacto. Para usar `IN` e `NOT IN`, passe uma lista ou um `SelectBuilder` a `in()` e `notIn()`. `TupleExpr` representa uma chave de várias colunas. `SubqueryExpr` coloca uma subconsulta na posição de um valor. Cabe ao chamador projetar a quantidade correspondente de colunas e limitar o resultado escalar a uma linha. Use consultas da mesma conexão e dialeto.
+
+`WindowExpr` aceita `ROW_NUMBER`, `RANK` e `DENSE_RANK`. `FunctionExpr` aceita as [funções predefinidas](src/Query/Expression/FunctionExpr.php), incluindo `COUNT` sem argumentos para `COUNT(*)`. A comparação de tuplas requer suporte do banco. No SQL Server o compilador recusa tuplas e exige ordenação nas funções de classificação.
+
+### Cópia e reescrita opcional
+
+`copy()` isola os builders aninhados das alterações posteriores no original. As condições preservam tags e metadados. O [ExprRewriter](src/Query/ExprRewriter.php) permite substituir folhas na cópia. Uma regra aplicada ao escopo externo não altera automaticamente as colunas internas de uma subconsulta, mesmo que os aliases coincidam.
+
+```php
+use ON\Database\Query\ExprRewriter;
+use ON\Database\Query\Expression\ColumnExpr;
+use ON\Database\Query\Expression\ValueExpressionInterface;
+
+$active = $users->active->eq(true);
+$author = $users->as('author');
+$asAuthor = new ExprRewriter(
+    leaf: static fn (ValueExpressionInterface $v) =>
+        $v instanceof ColumnExpr && $v->qualifier === 'u' ? $author->field($v->name) : $v,
+);
+$query = $author->select()->where($asAuthor->condition($active));
+```
+
+A opção `subquery` recebe cada builder aninhado, inclusive a fonte derivada. Ao fornecê-la, o chamador decide se copia, altera ou compartilha esse builder. A visita isolada de uma condição mantém subconsultas por referência quando não há callback. A cópia do builder as isola por padrão. SQL bruto permanece opaco. Extensões desconhecidas são preservadas por referência na cópia comum e recusadas na visita estrita. Uma referência cíclica entre consultas falha com `LogicException`.
+
 ### Escrita unificada e proteção contra mutações sem filtro
 
 Para criar uma linha inteiramente preenchida pelo banco, use `$db->execute(\ON\Database\Query\Write\PersistenceCommand::insertDefaults('notes'))`. O argumento opcional `returning` aceita colunas em dialetos com suporte a retorno. O método `insert()` continua recusando um mapa vazio.

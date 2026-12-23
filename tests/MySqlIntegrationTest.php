@@ -18,6 +18,8 @@ use PHPUnit\Framework\TestCase;
  */
 final class MySqlIntegrationTest extends TestCase
 {
+	use NestedSelectContract;
+
 	private ?Database $db = null;
 
 	/** @var list<string> */
@@ -53,6 +55,13 @@ final class MySqlIntegrationTest extends TestCase
 			$schema->table($table)->drop(ifExists: true);
 		}
 		$this->tablesToCleanup = [];
+	}
+
+	public function testNestedSelect(): void
+	{
+		self::assertNotNull($this->db);
+		$this->tablesToCleanup[] = 'scores';
+		$this->checkNestedSelect($this->db);
 	}
 
 	public function testInsertDefaultsAndNestedRollback(): void

@@ -28,7 +28,7 @@ final readonly class SqlSelectCompiler
 		$mainQualifier = $this->mainQualifier($query);
 		$distinct = $query->isDistinct() ? 'DISTINCT ' : '';
 		$columnsSql = $this->compileColumns($query, $mainQualifier, $params);
-		$fromSql = $this->compileFrom($query);
+		$fromSql = $this->compileFrom($query, $params);
 
 		$sql = sprintf('SELECT %s%s FROM %s', $distinct, $columnsSql, $fromSql);
 
@@ -193,8 +193,16 @@ final readonly class SqlSelectCompiler
 		return $aliases;
 	}
 
-	private function compileFrom(SelectBuilder $query): string
+	/** @param list<mixed> $params */
+	private function compileFrom(SelectBuilder $query, array &$params): string
 	{
+		if (($inner = $query->getDerivedSource()) !== null) {
+			$fragment = $this->compile($inner);
+			array_push($params, ...$fragment->parameters());
+
+			return '(' . $fragment->sql() . ') AS ' . $this->dialect->quoteIdentifier($this->mainQualifier($query));
+		}
+
 		$tableName = SchemaNaming::qualifyTable($query->getTable(), $this->tablePrefix);
 		$from = $this->dialect->quoteIdentifier($tableName);
 

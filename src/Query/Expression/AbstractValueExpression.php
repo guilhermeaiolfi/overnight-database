@@ -8,6 +8,7 @@ use ON\Database\Query\Condition\ComparisonCondition;
 use ON\Database\Query\Condition\ComparisonOperator;
 use ON\Database\Query\Condition\InCondition;
 use ON\Database\Query\Condition\NullCondition;
+use ON\Database\Query\SelectBuilder;
 use ON\Database\Query\Sort\Sort;
 use ON\Database\Query\Sort\SortDirection;
 
@@ -53,30 +54,34 @@ abstract class AbstractValueExpression implements ValueExpressionInterface
 		return new ComparisonCondition($this, ComparisonOperator::NOT_LIKE, self::normalizeOperand($pattern));
 	}
 
-	/**
-	 * @param iterable<mixed> $values
-	 */
-	final public function in(iterable $values): InCondition
+	/** @param iterable<mixed>|SelectBuilder $values */
+	final public function in(iterable|SelectBuilder $values): InCondition
 	{
-		$normalized = [];
-		foreach ($values as $value) {
-			$normalized[] = self::normalizeOperand($value);
-		}
+		return new InCondition($this, self::normalizeSet($values));
+	}
 
-		return new InCondition($this, $normalized, negated: false);
+	/** @param iterable<mixed>|SelectBuilder $values */
+	final public function notIn(iterable|SelectBuilder $values): InCondition
+	{
+		return new InCondition($this, self::normalizeSet($values), negated: true);
 	}
 
 	/**
-	 * @param iterable<mixed> $values
+	 * @param iterable<mixed>|SelectBuilder $values
+	 * @return list<ValueExpressionInterface>|SelectBuilder
 	 */
-	final public function notIn(iterable $values): InCondition
+	private static function normalizeSet(iterable|SelectBuilder $values): array|SelectBuilder
 	{
+		if ($values instanceof SelectBuilder) {
+			return $values;
+		}
+
 		$normalized = [];
 		foreach ($values as $value) {
 			$normalized[] = self::normalizeOperand($value);
 		}
 
-		return new InCondition($this, $normalized, negated: true);
+		return $normalized;
 	}
 
 	final public function isNull(): NullCondition

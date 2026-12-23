@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace ON\Database\Query;
 
+use Closure;
 use InvalidArgumentException;
+use LogicException;
 use ON\Database\ConnectionInterface;
 use ON\Database\Table;
 use ON\Database\Query\Condition\ConditionInterface;
@@ -41,6 +43,27 @@ final class SelectBuilder
 	private ?int $limit = null;
 
 	private ?int $offset = null;
+
+	private ?self $derived = null;
+
+	private bool $traversing = false;
+
+	/** Wrap a snapshot as a derived table on the same connection. */
+	public function asSource(string $alias): self
+	{
+		if (trim($alias) === '') {
+			throw new InvalidArgumentException('A derived source requires an alias.');
+		}
+		$outer = new self($this->connection, $this->dialect, $alias, $alias);
+		$outer->derived = $this->copy();
+
+		return $outer;
+	}
+
+	public function getDerivedSource(): ?self
+	{
+		return $this->derived;
+	}
 
 	/**
 	 * @param list<ValueExpressionInterface|AliasedExpr|string> $columns
@@ -167,7 +190,7 @@ final class SelectBuilder
 
 	public function toSql(): SqlFragment
 	{
-		return $this->compiler()->compile($this);
+		return $this->traverse(fn (): SqlFragment => $this->compiler()->compile($this));
 	}
 
 	/**
@@ -277,34 +300,66 @@ final class SelectBuilder
 		return $this->offset;
 	}
 
-	public function copy(): self
+	public function copy(?ExprRewriter $rewrite = null): self
 	{
-		return $this->cloneForAggregate(clearOrder: false, clearLimitOffset: false);
+		return $this->cloneForAggregate(clearOrder: false, clearLimitOffset: false, copy: $rewrite);
 	}
 
 	/** @internal */
-	public function cloneForAggregate(bool $clearOrder, bool $clearLimitOffset): self
+	public function cloneForAggregate(bool $clearOrder, bool $clearLimitOffset, ?ExprRewriter $copy = null): self
+	{
+		return $this->traverse(fn (): self => $this->copyParts(
+			$clearOrder,
+			$clearLimitOffset,
+			($copy ?? new ExprRewriter(allowOpaque: true))->forCopy(),
+		));
+	}
+
+	/**
+	 * @template T
+	 * @param Closure(): T $operation
+	 * @return T
+	 */
+	private function traverse(Closure $operation): mixed
+	{
+		if ($this->traversing) {
+			throw new LogicException('Cyclic SELECT query.');
+		}
+
+		$this->traversing = true;
+		try {
+			return $operation();
+		} finally {
+			$this->traversing = false;
+		}
+	}
+
+	private function copyParts(bool $clearOrder, bool $clearLimitOffset, ExprRewriter $copy): self
 	{
 		$clone = new self(
 			$this->connection,
 			$this->dialect,
 			$this->table,
 			$this->alias,
-			$this->columns,
+			array_map($copy->projection(...), $this->columns),
 		);
+		$clone->derived = $this->derived === null ? null : $copy->nested($this->derived);
 		$clone->distinct = $this->distinct;
-		$clone->joins = $this->joins;
-		$clone->groupBy = $this->groupBy;
+		foreach ($this->joins as $join) {
+			$on = $copy->condition($join->on);
+			$clone->joins[] = $on === $join->on ? $join : new JoinClause($join->type, $join->table, $on, $join->alias);
+		}
+		$clone->groupBy = array_map($copy->expression(...), $this->groupBy);
 
 		foreach ($this->conditions->getItems() as $item) {
-			$clone->conditions->addItem($item);
+			$clone->conditions->addItem($copy->item($item));
 		}
 		foreach ($this->having->getItems() as $item) {
-			$clone->having->addItem($item);
+			$clone->having->addItem($copy->item($item));
 		}
 
 		if (! $clearOrder) {
-			$clone->orderBy = $this->orderBy;
+			$clone->orderBy = array_map($copy->sort(...), $this->orderBy);
 		}
 		if (! $clearLimitOffset) {
 			$clone->limit = $this->limit;

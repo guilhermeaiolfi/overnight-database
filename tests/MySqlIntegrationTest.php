@@ -7,6 +7,7 @@ namespace Tests\ON\Database;
 use ON\Database\ConnectionConfig;
 use ON\Database\Database;
 use ON\Database\DatabaseFamily;
+use ON\Database\Query\Write\PersistenceCommand;
 use ON\Database\Exception\SchemaException;
 use ON\Database\Schema\ForeignKeyAction;
 use PHPUnit\Framework\TestCase;
@@ -52,6 +53,36 @@ final class MySqlIntegrationTest extends TestCase
 			$schema->table($table)->drop(ifExists: true);
 		}
 		$this->tablesToCleanup = [];
+	}
+
+	public function testInsertDefaultsAndNestedRollback(): void
+	{
+		self::assertNotNull($this->db);
+		$db = $this->db;
+		$this->tablesToCleanup[] = 'notes';
+		$db->schema()->table('notes')->create(static function ($t): void {
+			$t->column('id')->int()->autoIncrement()->primary()->add();
+			$t->column('score')->int()->default(7)->add();
+			$t->engine('InnoDB');
+		});
+
+		$db->transaction(static function () use ($db): void {
+			$insert = PersistenceCommand::insertDefaults('notes');
+			$result = $db->execute($insert);
+			self::assertSame(1, $result->affectedRows);
+			self::assertNotNull($result->generatedId);
+			$abort = new \RuntimeException('discard second row');
+			try {
+				$db->transaction(static function () use ($db, $insert, $abort): void {
+					$db->execute($insert);
+					throw $abort;
+				});
+			} catch (\RuntimeException $e) {
+				self::assertSame($abort, $e);
+			}
+			$db->transaction(static fn () => $db->execute($insert));
+		});
+		self::assertSame([['score' => 7], ['score' => 7]], $db->table('notes')->select('score')->fetchAll());
 	}
 
 	public function testMySqlMigrationOptionsRenamesPositioningAndTransactionGuard(): void

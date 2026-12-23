@@ -108,6 +108,8 @@ Notas importantes sobre leitura:
 
 ### Escrita unificada e proteção contra mutações sem filtro
 
+Para criar uma linha inteiramente preenchida pelo banco, use `$db->execute(\ON\Database\Query\Write\PersistenceCommand::insertDefaults('notes'))`. O argumento opcional `returning` aceita colunas em dialetos com suporte a retorno. O método `insert()` continua recusando um mapa vazio.
+
 Todas as mutações (`insert`, `update`, `delete`) passam por um único executor concreto (`SqlWriteExecutor::execute(PersistenceCommand): WriteResult`):
 
 ```php

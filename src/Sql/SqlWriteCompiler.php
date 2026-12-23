@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace ON\Database\Sql;
 
+use ON\Database\DatabaseFamily;
 use ON\Database\Exception\UnsafeWriteException;
 use ON\Database\Exception\UnsupportedOperationException;
 use ON\Database\Query\Condition\ConditionInterface;
@@ -78,6 +79,16 @@ final readonly class SqlWriteCompiler
 			} else {
 				$returningClause = ' RETURNING ' . $this->compileReturningColumns($command->returning);
 			}
+		}
+
+		if ($columns === []) {
+			$defaults = match ($this->dialect->family()) {
+				DatabaseFamily::Sqlite, DatabaseFamily::PostgreSQL, DatabaseFamily::SqlServer => ' DEFAULT VALUES',
+				DatabaseFamily::MySQL, DatabaseFamily::MariaDB => ' () VALUES ()',
+				default => throw new UnsupportedOperationException('Default-only INSERT is not supported on this dialect.'),
+			};
+
+			return SqlFragment::withParameters("INSERT INTO {$quotedTable}{$outputClause}{$defaults}{$returningClause}", []);
 		}
 
 		$conflictClause = '';

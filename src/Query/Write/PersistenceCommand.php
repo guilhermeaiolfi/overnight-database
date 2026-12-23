@@ -59,6 +59,12 @@ final readonly class PersistenceCommand
 		);
 	}
 
+	/** @param list<string> $returning */
+	public static function insertDefaults(string $table, array $returning = []): self
+	{
+		return new self(WriteOperation::INSERT, $table, returning: $returning);
+	}
+
 	/**
 	 * @param array<string, mixed> $values
 	 * @param list<string> $returning

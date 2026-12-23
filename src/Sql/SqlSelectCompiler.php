@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace ON\Database\Sql;
 
+use ON\Database\DatabaseFamily;
 use ON\Database\Query\Expression\AliasedExpr;
 use ON\Database\Query\Expression\ColumnExpr;
 use ON\Database\Query\Expression\ValueExpressionInterface;
@@ -22,19 +23,22 @@ final readonly class SqlSelectCompiler
 		$this->expressions = new SqlExpressionCompiler($dialect);
 	}
 
-	public function compile(SelectBuilder $query): SqlFragment
+	public function compile(SelectBuilder $query, bool $nested = false): SqlFragment
 	{
-		$params = [];
+		$sqlServer = $this->dialect->family() === DatabaseFamily::SqlServer;
+		$topZero = $sqlServer && $query->getLimit() === 0;
+		$params = $topZero ? [0] : [];
 		$mainQualifier = $this->mainQualifier($query);
 		$distinct = $query->isDistinct() ? 'DISTINCT ' : '';
+		$top = $topZero ? 'TOP (?) ' : '';
 		$columnsSql = $this->compileColumns($query, $mainQualifier, $params);
 		$fromSql = $this->compileFrom($query, $params);
 
-		$sql = sprintf('SELECT %s%s FROM %s', $distinct, $columnsSql, $fromSql);
+		$sql = sprintf('SELECT %s%s%s FROM %s', $distinct, $top, $columnsSql, $fromSql);
 
 		foreach ($query->getJoins() as $join) {
 			$joinTable = SchemaNaming::qualifyTable($join->table, $this->tablePrefix);
-			$joinTarget = $this->dialect->quoteIdentifier($joinTable);
+			$joinTarget = $this->dialect->quoteQualified(...explode('.', $joinTable));
 			if ($join->alias !== null) {
 				$joinTarget .= ' AS ' . $this->dialect->quoteIdentifier($join->alias);
 			}
@@ -86,7 +90,20 @@ final readonly class SqlSelectCompiler
 			$sql .= ' ORDER BY ' . implode(', ', $orderParts);
 		}
 
-		$limitOffset = $this->dialect->compileLimitOffset($query->getLimit(), $query->getOffset());
+		if ($topZero) {
+			return SqlFragment::withParameters($sql, $params);
+		}
+
+		$offset = $query->getOffset();
+		if ($sqlServer) {
+			if ($sorts === [] && ($query->getLimit() !== null || $offset !== null)) {
+				$sql .= ' ORDER BY (SELECT NULL)';
+			} elseif ($nested && $sorts !== []) {
+				$offset ??= 0;
+			}
+		}
+
+		$limitOffset = $this->dialect->compileLimitOffset($query->getLimit(), $offset);
 		if ($limitOffset->sql() !== '') {
 			$sql .= ' ' . $limitOffset->sql();
 			$params = [...$params, ...$limitOffset->parameters()];
@@ -102,7 +119,7 @@ final readonly class SqlSelectCompiler
 			$innerQuery->selectRaw('1');
 		}
 
-		$inner = $this->compile($innerQuery);
+		$inner = $this->compile($innerQuery, nested: true);
 
 		$sql = sprintf('SELECT COUNT(*) AS %s FROM (%s) AS %s',
 			$this->dialect->quoteIdentifier('aggregate_count'),
@@ -175,7 +192,7 @@ final readonly class SqlSelectCompiler
 
 	private function mainQualifier(SelectBuilder $query): string
 	{
-		return $query->getAlias() ?? SchemaNaming::qualifyTable($query->getTable(), $this->tablePrefix);
+		return $query->getAlias() ?? SchemaNaming::tableName(SchemaNaming::qualifyTable($query->getTable(), $this->tablePrefix));
 	}
 
 	/**
@@ -197,14 +214,14 @@ final readonly class SqlSelectCompiler
 	private function compileFrom(SelectBuilder $query, array &$params): string
 	{
 		if (($inner = $query->getDerivedSource()) !== null) {
-			$fragment = $this->compile($inner);
+			$fragment = $this->compile($inner, nested: true);
 			array_push($params, ...$fragment->parameters());
 
 			return '(' . $fragment->sql() . ') AS ' . $this->dialect->quoteIdentifier($this->mainQualifier($query));
 		}
 
 		$tableName = SchemaNaming::qualifyTable($query->getTable(), $this->tablePrefix);
-		$from = $this->dialect->quoteIdentifier($tableName);
+		$from = $this->dialect->quoteQualified(...explode('.', $tableName));
 
 		if ($query->getAlias() !== null) {
 			$from .= ' AS ' . $this->dialect->quoteIdentifier($query->getAlias());

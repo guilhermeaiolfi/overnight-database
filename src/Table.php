@@ -62,7 +62,7 @@ final readonly class Table
 
 	public function field(string $column): ColumnExpr
 	{
-		return new ColumnExpr($column, $this->alias ?? $this->qualifiedName());
+		return new ColumnExpr($column, $this->alias ?? SchemaNaming::tableName($this->qualifiedName()));
 	}
 
 	public function select(ValueExpressionInterface|AliasedExpr|string ...$columns): SelectBuilder

@@ -246,6 +246,17 @@ $schema->table('employees')->drop(ifExists: true);
   - **PostgreSQL:** compilação SQL de consultas, escritas (`RETURNING`, `ON CONFLICT DO NOTHING`) e DDL principal + introspector básico.
   - **SQL Server:** compilação SQL de consultas (`OFFSET ... FETCH`) e escritas (`OUTPUT INSERTED/DELETED`); compilação DDL e introspector ainda não implementados (`UnsupportedDialectException`).
 
+## Compatibilidade de dados e nomes físicos
+
+O [mapa de testes do master](MASTER-TESTS.md) registra os contratos de origem e as adaptações desta biblioteca.
+
+- Parâmetros `DateTimeInterface` passados diretamente ao PDO são convertidos para UTC, sem alterar o objeto de origem. Para preservar horário civil local, passe uma string já formatada. Streams usam `PDO::PARAM_LOB`.
+- Para colunas decimais novas no SQLite, o tipo físico é `TEXT`. Envie uma string decimal para conservar todos os dígitos e zeros finais. Ordenações sem conversão são lexicográficas. Uma conversão SQL para número pode perder precisão. Não há migração automática de colunas existentes.
+- `StorageType::decimal(8)` conserva a precisão sem inventar uma escala. Sem precisão, PostgreSQL gera `NUMERIC`, MySQL e MariaDB geram `DECIMAL(10, 2)` e SQL Server gera `DECIMAL(18, 2)`. O atalho `ColumnBuilder::decimal()` continua com precisão 10 e escala 2 por padrão.
+- Em consultas e mutações, `app.users` com o prefixo `on_` identifica `app.on_users`. Use aliases distintos para tabelas homônimas em schemas diferentes. Pontos em aliases ou nomes de colunas permanecem parte do identificador.
+- Com PDO, a detecção de `INSERT RETURNING` considera a versão do SQLite e do MariaDB. A configuração explícita `insertReturning` tem precedência nesses drivers. SQL Server também aceita a desativação de `OUTPUT` no INSERT.
+- Nomes gerados para índices e chaves estrangeiras com mais de 63 bytes recebem um sufixo determinístico. Nomes explícitos e os nomes curtos existentes não mudam.
+
 ## Executando testes, análise estática e demonstração
 
 ```bash

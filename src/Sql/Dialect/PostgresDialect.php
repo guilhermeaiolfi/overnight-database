@@ -69,7 +69,7 @@ final class PostgresDialect extends AbstractDialect
 			StorageTypeKind::INT => 'INTEGER',
 			StorageTypeKind::BIGINT => 'BIGINT',
 			StorageTypeKind::FLOAT => 'DOUBLE PRECISION',
-			StorageTypeKind::DECIMAL => sprintf('NUMERIC(%d,%d)', $type->precision ?? 10, $type->scale ?? 2),
+			StorageTypeKind::DECIMAL => $this->decimalType($type, 'NUMERIC', 'NUMERIC'),
 			StorageTypeKind::BOOL => 'BOOLEAN',
 			StorageTypeKind::STRING => $type->length !== null ? sprintf('VARCHAR(%d)', $type->length) : 'TEXT',
 			StorageTypeKind::TEXT => 'TEXT',

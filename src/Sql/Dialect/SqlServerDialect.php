@@ -11,6 +11,10 @@ use ON\Database\Sql\SqlFragment;
 
 final class SqlServerDialect extends AbstractDialect
 {
+	public function __construct(private readonly bool $insertReturning = true)
+	{
+	}
+
 	public function family(): DatabaseFamily
 	{
 		return DatabaseFamily::SqlServer;
@@ -40,7 +44,7 @@ final class SqlServerDialect extends AbstractDialect
 
 	public function supportsInsertReturning(): bool
 	{
-		return true;
+		return $this->insertReturning;
 	}
 
 	public function supportsUpdateReturning(): bool
@@ -69,7 +73,7 @@ final class SqlServerDialect extends AbstractDialect
 			StorageTypeKind::INT => 'INT',
 			StorageTypeKind::BIGINT => 'BIGINT',
 			StorageTypeKind::FLOAT => 'FLOAT',
-			StorageTypeKind::DECIMAL => sprintf('DECIMAL(%d,%d)', $type->precision ?? 10, $type->scale ?? 2),
+			StorageTypeKind::DECIMAL => $this->decimalType($type, 'DECIMAL', 'DECIMAL(18, 2)'),
 			StorageTypeKind::BOOL => 'BIT',
 			StorageTypeKind::STRING => $type->length !== null ? sprintf('NVARCHAR(%d)', $type->length) : 'NVARCHAR(MAX)',
 			StorageTypeKind::TEXT => 'NVARCHAR(MAX)',

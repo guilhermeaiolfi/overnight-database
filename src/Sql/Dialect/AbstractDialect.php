@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace ON\Database\Sql\Dialect;
 
+use ON\Database\Schema\StorageType;
 use ON\Database\Sql\SqlFragment;
 
 abstract class AbstractDialect implements DialectInterface
@@ -36,6 +37,17 @@ abstract class AbstractDialect implements DialectInterface
 		}
 
 		return SqlFragment::withParameters(implode(' ', $parts), $params);
+	}
+
+	protected function decimalType(StorageType $type, string $name, string $default): string
+	{
+		if ($type->precision === null) {
+			return $default;
+		}
+
+		return $type->scale === null
+			? sprintf('%s(%d)', $name, $type->precision)
+			: sprintf('%s(%d, %d)', $name, $type->precision, $type->scale);
 	}
 
 	public function usesOutputClause(): bool

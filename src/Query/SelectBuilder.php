@@ -188,9 +188,9 @@ final class SelectBuilder
 		return $this;
 	}
 
-	public function toSql(): SqlFragment
+	public function toSql(bool $nested = false): SqlFragment
 	{
-		return $this->traverse(fn (): SqlFragment => $this->compiler()->compile($this));
+		return $this->traverse(fn (): SqlFragment => $this->compiler()->compile($this, $nested));
 	}
 
 	/**

@@ -45,7 +45,7 @@ final readonly class SqlWriteCompiler
 	private function compileInsert(PersistenceCommand $command): SqlFragment
 	{
 		$tableName = SchemaNaming::qualifyTable($command->table, $this->tablePrefix);
-		$quotedTable = $this->dialect->quoteIdentifier($tableName);
+		$quotedTable = $this->dialect->quoteQualified(...explode('.', $tableName));
 
 		$columns = [];
 		$placeholders = [];
@@ -128,7 +128,7 @@ final readonly class SqlWriteCompiler
 		}
 
 		$tableName = SchemaNaming::qualifyTable($command->table, $this->tablePrefix);
-		$quotedTable = $this->dialect->quoteIdentifier($tableName);
+		$quotedTable = $this->dialect->quoteQualified(...explode('.', $tableName));
 
 		$assignments = [];
 		$params = [];
@@ -165,7 +165,7 @@ final readonly class SqlWriteCompiler
 
 		$whereClause = '';
 		if (! $command->conditions->isEmpty()) {
-			$where = $this->expressions->compileConditionList($command->conditions, stripQualifier: $tableName);
+			$where = $this->expressions->compileConditionList($command->conditions, stripQualifier: SchemaNaming::tableName($tableName));
 			$whereClause = ' WHERE ' . $where->sql();
 			$params = [...$params, ...$where->parameters()];
 		}
@@ -189,7 +189,7 @@ final readonly class SqlWriteCompiler
 		}
 
 		$tableName = SchemaNaming::qualifyTable($command->table, $this->tablePrefix);
-		$quotedTable = $this->dialect->quoteIdentifier($tableName);
+		$quotedTable = $this->dialect->quoteQualified(...explode('.', $tableName));
 
 		$outputClause = '';
 		$returningClause = '';
@@ -212,7 +212,7 @@ final readonly class SqlWriteCompiler
 		$params = [];
 		$whereClause = '';
 		if (! $command->conditions->isEmpty()) {
-			$where = $this->expressions->compileConditionList($command->conditions, stripQualifier: $tableName);
+			$where = $this->expressions->compileConditionList($command->conditions, stripQualifier: SchemaNaming::tableName($tableName));
 			$whereClause = ' WHERE ' . $where->sql();
 			$params = $where->parameters();
 		}

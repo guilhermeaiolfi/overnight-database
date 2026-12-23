@@ -10,6 +10,10 @@ use ON\Database\Schema\StorageTypeKind;
 
 final class SqliteDialect extends AbstractDialect
 {
+	public function __construct(private readonly bool $insertReturning = true)
+	{
+	}
+
 	public function family(): DatabaseFamily
 	{
 		return DatabaseFamily::Sqlite;
@@ -22,7 +26,7 @@ final class SqliteDialect extends AbstractDialect
 
 	public function supportsInsertReturning(): bool
 	{
-		return true;
+		return $this->insertReturning;
 	}
 
 	public function supportsUpdateReturning(): bool
@@ -45,7 +49,7 @@ final class SqliteDialect extends AbstractDialect
 		return match ($type->kind) {
 			StorageTypeKind::INT, StorageTypeKind::BIGINT, StorageTypeKind::BOOL => 'INTEGER',
 			StorageTypeKind::FLOAT => 'REAL',
-			StorageTypeKind::DECIMAL => 'NUMERIC',
+			StorageTypeKind::DECIMAL => 'TEXT',
 			StorageTypeKind::STRING, StorageTypeKind::TEXT, StorageTypeKind::DATE, StorageTypeKind::DATETIME, StorageTypeKind::TIME, StorageTypeKind::JSON, StorageTypeKind::UUID => 'TEXT',
 			StorageTypeKind::BINARY => 'BLOB',
 		};

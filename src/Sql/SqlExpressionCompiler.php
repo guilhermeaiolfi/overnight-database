@@ -107,7 +107,7 @@ final readonly class SqlExpressionCompiler
 		}
 
 		if ($expression instanceof SubqueryExpr) {
-			$inner = $expression->query->toSql();
+			$inner = $expression->query->toSql(nested: true);
 
 			return new SqlFragment('(' . $inner->sql() . ')', $inner->parameters());
 		}
@@ -250,7 +250,7 @@ final readonly class SqlExpressionCompiler
 
 	private function compileExists(ExistsCondition $condition): SqlFragment
 	{
-		$inner = $condition->query->toSql();
+		$inner = $condition->query->toSql(nested: true);
 
 		return new SqlFragment(($condition->negated ? 'NOT ' : '') . 'EXISTS (' . $inner->sql() . ')', $inner->parameters());
 	}
@@ -263,7 +263,7 @@ final readonly class SqlExpressionCompiler
 
 		$expr = $this->compileExpression($condition->expression, $defaultQualifier, $stripQualifier);
 		if ($condition->values instanceof SelectBuilder) {
-			$inner = $condition->values->toSql();
+			$inner = $condition->values->toSql(nested: true);
 
 			return new SqlFragment(
 				$expr->sql() . ($condition->negated ? ' NOT IN (' : ' IN (') . $inner->sql() . ')',

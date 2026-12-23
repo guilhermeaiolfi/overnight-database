@@ -36,6 +36,19 @@ final class SqliteSchemaIntrospector implements SchemaIntrospectorInterface
 		$createSql = is_string($exists['sql'] ?? null) ? $exists['sql'] : '';
 		$quoted = '"' . str_replace('"', '""', $qualifiedTable) . '"';
 
+		// Ignore quoted names, string defaults and comments before checking the actual key clause.
+		$tokens = preg_replace(
+			<<<'SQL'
+			~'(?:''|[^'])*'|"(?:""|[^"])*"|`(?:``|[^`])*`|\[[^\]]*\]|--[^\r\n]*|/\*.*?\*/~s
+			SQL,
+			' ',
+			$createSql,
+		);
+		$hasAutoIncrement = preg_match(
+			'/\bPRIMARY\s+KEY(?:\s+(?:ASC|DESC))?(?:\s+ON\s+CONFLICT\s+\w+)?\s+AUTOINCREMENT\b/i',
+			$tokens ?? '',
+		) === 1;
+
 		$columns = [];
 		$pkCols = [];
 		foreach ($connection->fetchAll("PRAGMA table_info({$quoted})") as $row) {
@@ -49,7 +62,7 @@ final class SqliteSchemaIntrospector implements SchemaIntrospectorInterface
 				$pkCols[$pkOrder] = $name;
 			}
 
-			$autoInc = $pkOrder === 1 && stripos($createSql, 'AUTOINCREMENT') !== false;
+			$autoInc = $pkOrder === 1 && $hasAutoIncrement;
 			$columns[$name] = new ColumnSchema(
 				name: $name,
 				rawType: $rawType,

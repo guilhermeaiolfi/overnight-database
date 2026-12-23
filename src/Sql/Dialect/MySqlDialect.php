@@ -84,7 +84,7 @@ final class MySqlDialect extends AbstractDialect
 			StorageTypeKind::INT => 'INT' . $unsigned,
 			StorageTypeKind::BIGINT => 'BIGINT' . $unsigned,
 			StorageTypeKind::FLOAT => 'DOUBLE' . $unsigned,
-			StorageTypeKind::DECIMAL => sprintf('DECIMAL(%d,%d)%s', $type->precision ?? 10, $type->scale ?? 2, $unsigned),
+			StorageTypeKind::DECIMAL => $this->decimalType($type, 'DECIMAL', 'DECIMAL(10, 2)') . $unsigned,
 			StorageTypeKind::BOOL => 'TINYINT(1)',
 			StorageTypeKind::STRING => sprintf('VARCHAR(%d)', $type->length ?? 255),
 			StorageTypeKind::TEXT => 'TEXT',

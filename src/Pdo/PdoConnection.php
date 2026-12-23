@@ -5,7 +5,9 @@ declare(strict_types=1);
 namespace ON\Database\Pdo;
 
 use BackedEnum;
+use DateTimeImmutable;
 use DateTimeInterface;
+use DateTimeZone;
 use ON\Database\ConnectionConfig;
 use ON\Database\ConnectionInterface;
 use ON\Database\DatabaseFamily;
@@ -249,6 +251,8 @@ final class PdoConnection implements ConnectionInterface
 					} else {
 						$statement->bindValue($position, $normalized, PDO::PARAM_BOOL);
 					}
+				} elseif (is_resource($normalized)) {
+					$statement->bindValue($position, $normalized, PDO::PARAM_LOB);
 				} elseif (is_int($normalized)) {
 					$statement->bindValue($position, $normalized, PDO::PARAM_INT);
 				} else {
@@ -276,7 +280,9 @@ final class PdoConnection implements ConnectionInterface
 		}
 
 		if ($value instanceof DateTimeInterface) {
-			return $value->format('Y-m-d H:i:s');
+			return DateTimeImmutable::createFromInterface($value)
+				->setTimezone(new DateTimeZone('UTC'))
+				->format('Y-m-d H:i:s');
 		}
 
 		return $value;

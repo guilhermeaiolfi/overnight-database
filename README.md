@@ -1,2 +1,221 @@
 # overnight-database
-Independent PHP database layer for queries, data changes, and schema migrations.
+
+Camada PHP (`>= 8.3`) independente de banco de dados para consultas, mutações de dados e migrações de schema, sem dependência de ORM, Registry ou framework.
+
+## Instalação
+
+O pacote ainda **não foi publicado no Packagist**. Para usar localmente neste repositório:
+
+```bash
+composer install
+```
+
+Para consumir em outro projeto PHP via repositório local `path` no `composer.json`:
+
+```json
+{
+    "repositories": [
+        {
+            "type": "path",
+            "url": "../ondatabase"
+        }
+    ],
+    "require": {
+        "guilhermeaiolfi/overnight-database": "dev-main"
+    }
+}
+```
+
+## Uso rápido
+
+### Conexão, SQL parametrizado e transações
+
+```php
+use ON\Database\ConnectionConfig;
+use ON\Database\Database;
+
+// SQLite em memória (com PRAGMA foreign_keys = ON por padrão)
+$db = Database::sqliteMemory(tablePrefix: 'app_');
+
+// Ou via PDO / ConnectionConfig
+$db = Database::connect(new ConnectionConfig(
+    dsn: 'mysql:host=127.0.0.1;dbname=app;charset=utf8mb4',
+    username: 'root',
+    password: 'secret',
+    tablePrefix: 'app_',
+));
+
+// Transações (com savepoints em chamadas aninhadas)
+$db->transaction(static function () use ($db): void {
+    $db->sql('INSERT INTO app_logs (message) VALUES (?)', ['started']);
+});
+```
+
+> **Integridade transacional:** `PdoConnection::transaction()` lança `TransactionException` se o callback encerrar a transação inesperadamente antes do commit (por exemplo via `rollBack()` manual no `PDO` ou DDL com commit implícito). Em MySQL/MariaDB, o `SchemaBuilder` recusa emitir DDL quando `isInTransaction() === true` (lançando `SchemaException` antes de enviar qualquer SQL).
+
+### Consultas e mutações em tabela física
+
+```php
+$users = $db->table('users');
+$posts = $db->table('posts');
+$dynamicCol = 'role';
+
+// Leitura fluente: strings ('id', 'email') qualificam automaticamente na tabela principal,
+// propriedades mágicas ($t->id) e campo dinâmico ($t->field($name)) funcionam em conjunto
+$active = $users->select('id', 'email', $users->field($dynamicCol))
+    ->where($users->active->eq(true))
+    ->where($users->tenant_id->eq(42), 'scope:tenant') // tag opcional final
+    ->orderBy($users->id->desc())
+    ->limit(20)
+    ->fetchAll();
+
+// JOIN aceitando Table diretamente (sem aliases explícitos, preservando prefixo e desambiguando colunas homônimas)
+$feed = $posts->select('id', 'title', $users->email->as('author_email'))
+    ->join($users, $posts->user_id->eq($users->id))
+    ->fetchAll();
+
+// Self-join com aliases explícitos
+$e = $db->table('employees', 'e');
+$m = $db->table('employees', 'm');
+$org = $e->select('id', 'name', $m->name->as('manager_name'))
+    ->leftJoin($m, $e->manager_id->eq($m->id))
+    ->fetchAll();
+
+// Remoção de filtros por tag ou prefixo
+$query = $users->select()->where($users->deleted_at->isNull(), 'scope:soft_delete');
+$query->withoutTag('scope:soft_delete');
+
+// Existência e contagem
+$exists = $users->select()->where($users->id->eq(10))->exists();
+$total  = $users->select()->where($users->active->eq(true))->count();
+```
+
+Notas importantes sobre leitura:
+- `count()` ignora `orderBy()`, `limit()` e `offset()` (conta o total de linhas correspondentes aos filtros).
+- Em MySQL/MariaDB, `select()->distinct()->join(...)->count()` sobre tabelas com colunas homônimas falha na subconsulta (`Duplicate column name`) porque `SELECT DISTINCT *` mantém nomes repetidos. Nesses casos, projete explicitamente com aliases:
+  ```php
+  $posts->select($posts->id, $users->id->as('author_id'))
+      ->distinct()
+      ->join($users, $posts->user_id->eq($users->id))
+      ->count();
+  ```
+- `limit(0)` é preservado em `exists()` (`false`) e `fetchOne()` (`null`).
+- Aliases de tabela (`$db->table('users', 'u')`) são suportados apenas em `SELECT` (incluindo `JOIN`s). Tentar chamar `insert()`, `update()` ou `delete()` em um handle com alias lança `UnsupportedOperationException`.
+
+### Escrita unificada e proteção contra mutações sem filtro
+
+Todas as mutações (`insert`, `update`, `delete`) passam por um único executor concreto (`SqlWriteExecutor::execute(PersistenceCommand): WriteResult`):
+
+```php
+// INSERT
+$inserted = $users->insert([
+    'name' => 'Ana',
+    'active' => true,
+])->execute(); // WriteResult(affectedRows, generatedId, rows)
+
+// UPDATE exige filtro efetivo
+$users->update(['active' => false])
+    ->where($users->id->eq(10))
+    ->execute();
+
+// DELETE sem filtro (ou após remover todas as tags, ou com predicado vazio notIn([]))
+// lança UnsafeWriteException antes de compilar SQL.
+// Mutação coletiva total exige opt-in explícito:
+$users->delete()->all()->execute();
+```
+
+### Schema, DDL e inspeção após DDL
+
+Uma única forma de declarar tabelas, colunas, índices e chaves estrangeiras via `$db->schema()->table('...')`:
+
+```php
+use ON\Database\DatabaseFamily;
+use ON\Database\Schema\ForeignKeyAction;
+
+$schema = $db->schema();
+$employees = $schema->table('employee_relationships');
+
+$employees->createIfNotExists(static function ($t): void {
+    $t->column('id')->int()->autoIncrement()->primary()->add();
+    $t->column('user_id')->int()->index()->add();
+    $t->column('employment_type')->string(50)->add();
+    $t->column('active')->bool()->default(true)->index()->add();
+    $t->column('left_on')->date()->nullable()->add();
+    $t->column('document_number')->string(120)->nullable()->add();
+    $t->column('createdon')->datetime()->add();
+    $t->column('modifiedon')->datetime()->nullable()->add();
+
+    $t->foreignKey('user_id')
+        ->references('users', 'id')
+        ->onDelete(ForeignKeyAction::CASCADE)
+        ->add();
+
+    // Escopo explícito por família (genérico para qualquer dialeto)
+    $t->forFamily([DatabaseFamily::MySQL, DatabaseFamily::MariaDB], static function ($m): void {
+        $m->engine('InnoDB')
+          ->charset('utf8mb4')
+          ->collation('utf8mb4_unicode_ci');
+    });
+});
+
+// Inspeção prefix-aware e sempre atualizada após DDL
+// exists() / hasTable() usam SQL mínimo sem introspecção completa; inspect() retorna ?TableSchema
+$parentCol = $schema->table('acl_resources')->hasColumn('parent_id') ? 'parent_id' : 'parent';
+
+// ALTER usa exatamente a mesma API de colunas, com ação terminal explícita: add(), change(), rename(), drop()
+$employees->alter(static function ($t): void {
+    $t->column('notes')->text()->nullable()->add();
+    $t->column('department')->string(120)->nullable()->add();
+    $t->column('left_on')->drop();
+    $t->index('department')->name('idx_emp_department')->add();
+
+    // Renome com troca de tipo escopado a MySQL/MariaDB (SQLite suporta apenas rename sem troca de tipo)
+    $t->forFamily([DatabaseFamily::MySQL, DatabaseFamily::MariaDB], static function ($m): void {
+        $m->column('document_number')->string(255)->nullable()->rename('hiring_doc');
+    });
+});
+
+$employees->rename('employees');
+$schema->table('employees')->drop(ifExists: true);
+```
+
+> **Tipos históricos exatos:** `float()` portátil compila para `DOUBLE` no MySQL. Quando uma migração histórica precisar de um tipo SQL exato (como `FLOAT` ou `LONGTEXT`), use `->raw(...)`: `$t->column('ratio')->raw('FLOAT')->nullable()->add()` ou `$t->column('body')->raw('LONGTEXT')->nullable()->add()`.
+
+## Política provisória de dialetos e limites da v1
+
+- **Default provisório para opções fora do dialeto** (decisão definitiva pendente em [DESIGN_DECISIONS.md](DESIGN_DECISIONS.md)): quando uma opção específica de dialeto (`engine`, `charset`, `collation`, `after()`, `first()`) não puder ser honrada pelo dialeto ativo, o compilador lança `UnsupportedDialectException`. Use `forFamily(DatabaseFamily|array $families, callable $callback)` para migrações multi-banco.
+- **Operações que afetam integridade:** `ignoreConflictOn()` em MySQL/MariaDB/SQL Server e `returning()` em dialetos sem suporte nativo lançam `UnsupportedOperationException` (nunca emitem `INSERT IGNORE` silencioso).
+- **Cobertura por banco na v1:**
+  - **SQLite:** execução real em memória (CRUD, transações, DDL suportado, inspeção, FK cascade). Operações DDL não suportadas nativamente sem rebuild (`ALTER COLUMN`, `ADD/DROP FOREIGN KEY` via `ALTER TABLE`, `CHANGE PRIMARY KEY`, `RENAME COLUMN` com troca de tipo) lançam `UnsupportedDialectException`.
+  - **MySQL / MariaDB:** compilação SQL completa para migrações (incluindo `ENGINE`, `CHARSET`, `COLLATE`, `RENAME TABLE`, `CHANGE COLUMN`, `FIRST`/`AFTER`, PK/FK/índices), introspector via `INFORMATION_SCHEMA`, e guarda contra DDL em transação ativa.
+  - **PostgreSQL:** compilação SQL de consultas, escritas (`RETURNING`, `ON CONFLICT DO NOTHING`) e DDL principal + introspector básico.
+  - **SQL Server:** compilação SQL de consultas (`OFFSET ... FETCH`) e escritas (`OUTPUT INSERTED/DELETED`); compilação DDL e introspector ainda não implementados (`UnsupportedDialectException`).
+
+## Executando testes, análise estática e demonstração
+
+```bash
+composer test
+composer analyse
+composer demo
+```
+
+> **Sobre a demonstração (`composer demo`):** o `down()` de [examples/employee_relationships_migration.php](examples/employee_relationships_migration.php) pressupõe que a tabela `employee_relationships` e o recurso ACL `module:employee` pertencem à própria migração, removendo apenas esses registros e preservando linhas alheias (como `module:finance`).
+
+### Teste opcional de integração MySQL
+
+O teste [tests/MySqlIntegrationTest.php](tests/MySqlIntegrationTest.php) é pulado automaticamente quando `ON_DATABASE_TEST_MYSQL_DSN` não está definido. Para executá-lo contra um servidor MySQL/MariaDB de teste (usa prefixo único por execução e limpa as próprias tabelas ao final):
+
+```powershell
+$env:ON_DATABASE_TEST_MYSQL_DSN = "mysql:host=127.0.0.1;dbname=test_db;charset=utf8mb4"
+$env:ON_DATABASE_TEST_MYSQL_USER = "root"
+$env:ON_DATABASE_TEST_MYSQL_PASSWORD = ""
+composer test
+```
+
+## Decisões em aberto e roadmap
+
+Veja [DESIGN_DECISIONS.md](DESIGN_DECISIONS.md) para a separação entre decisões de design pendentes e pendências de implementação.
+
+## Licença
+
+MIT. Partes autocontidas de `DatabaseFamily`, `ConnectionInterface`, `PdoConnection`, `ConditionList`, `TagSet`, `StorageType`, `SchemaNaming` e builders de schema foram adaptadas de `guilhermeaiolfi/overnight-data` (licença MIT).

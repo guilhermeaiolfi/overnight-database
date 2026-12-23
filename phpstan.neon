@@ -1,0 +1,8 @@
+parameters:
+    level: 8
+    universalObjectCratesClasses:
+        - ON\Database\Table
+    paths:
+        - src
+        - tests
+        - examples

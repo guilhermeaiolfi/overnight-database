@@ -1,0 +1,41 @@
+{
+    "name": "guilhermeaiolfi/overnight-database",
+    "description": "Independent PHP database layer for queries, data changes, and schema migrations.",
+    "type": "library",
+    "license": "MIT",
+    "keywords": [
+        "php",
+        "database",
+        "dbal",
+        "sql",
+        "query-builder",
+        "schema",
+        "migrations"
+    ],
+    "require": {
+        "php": ">=8.3",
+        "ext-pdo": "*"
+    },
+    "require-dev": {
+        "phpunit/phpunit": "^11.5",
+        "phpstan/phpstan": "^2.1"
+    },
+    "autoload": {
+        "psr-4": {
+            "ON\\Database\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "Tests\\ON\\Database\\": "tests/"
+        }
+    },
+    "scripts": {
+        "test": "phpunit",
+        "analyse": "phpstan analyse --memory-limit=256M",
+        "demo": "php examples/employee_relationships_migration.php"
+    },
+    "config": {
+        "sort-packages": true
+    }
+}

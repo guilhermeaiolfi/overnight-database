@@ -32,6 +32,9 @@ final class PdoConnection implements ConnectionInterface
 
 	private int $transactionDepth = 0;
 
+	/** A failed inner rollback must prevent enclosing callbacks from committing. */
+	private ?TransactionException $rollbackOnly = null;
+
 	public function __construct(
 		private readonly PDO $pdo,
 		private readonly string $tablePrefix = '',
@@ -169,46 +172,60 @@ final class PdoConnection implements ConnectionInterface
 
 	public function transaction(callable $callback): mixed
 	{
-		$nested = $this->pdo->inTransaction();
 		$savepoint = null;
-
-		if (! $nested) {
-			$this->pdo->beginTransaction();
-			$this->transactionDepth = 1;
-		} else {
-			$this->transactionDepth++;
-			$savepoint = 'on_sp_' . $this->transactionDepth;
-			$this->executeSavepoint('SAVEPOINT ' . $savepoint);
+		if ($this->pdo->inTransaction()) {
+			if ($this->rollbackOnly !== null) {
+				throw $this->rollbackOnly;
+			}
+			$savepoint = 'on_sp_' . ($this->transactionDepth + 1);
+			$this->savepointSql('SAVEPOINT', 'SAVE TRANSACTION', $savepoint);
+		} elseif (! $this->pdo->beginTransaction()) {
+			throw new TransactionException('Could not start a database transaction.');
 		}
 
+		++$this->transactionDepth;
 		try {
 			$result = $callback();
 
+			if ($this->rollbackOnly !== null) {
+				throw $this->rollbackOnly;
+			}
 			if (! $this->pdo->inTransaction()) {
 				throw new TransactionException(
 					'Active database transaction ended unexpectedly before commit (for example via manual commit/rollBack or implicit DDL commit).',
 				);
 			}
 
-			if (! $nested) {
-				$this->pdo->commit();
-			} elseif ($savepoint !== null) {
-				$this->releaseSavepoint($savepoint);
+			if ($savepoint !== null) {
+				$this->savepointSql('RELEASE SAVEPOINT', null, $savepoint);
+			} elseif (! $this->pdo->commit()) {
+				throw new TransactionException('Database commit was not confirmed.');
 			}
 
 			return $result;
-		} catch (Throwable $e) {
-			if ($this->pdo->inTransaction()) {
-				if (! $nested) {
-					$this->pdo->rollBack();
-				} elseif ($savepoint !== null) {
-					$this->rollbackSavepoint($savepoint);
+		} catch (Throwable $cause) {
+			try {
+				if ($this->pdo->inTransaction()) {
+					if ($savepoint !== null) {
+						$this->savepointSql('ROLLBACK TO SAVEPOINT', 'ROLLBACK TRANSACTION', $savepoint);
+					} elseif (! $this->pdo->rollBack()) {
+						throw new TransactionException('Database rollback was not confirmed.');
+					}
 				}
+			} catch (Throwable $rollbackFailure) {
+				$this->rollbackOnly = new TransactionException(
+					'Transaction failed and rollback could not be confirmed.',
+					previous: $cause,
+					rollbackFailure: $rollbackFailure,
+				);
+				throw $this->rollbackOnly;
 			}
 
-			throw $e;
+			throw $cause;
 		} finally {
-			$this->transactionDepth = max(0, $this->transactionDepth - 1);
+			if (--$this->transactionDepth === 0) {
+				$this->rollbackOnly = null;
+			}
 		}
 	}
 
@@ -265,35 +282,11 @@ final class PdoConnection implements ConnectionInterface
 		return $value;
 	}
 
-	private function executeSavepoint(string $sql): void
+	private function savepointSql(string $operation, ?string $sqlServerOperation, string $name): void
 	{
-		if ($this->family === DatabaseFamily::SqlServer) {
-			$name = substr($sql, strlen('SAVEPOINT '));
-			$this->pdo->exec('SAVE TRANSACTION ' . $name);
-
-			return;
+		$sql = $this->family === DatabaseFamily::SqlServer ? $sqlServerOperation : $operation;
+		if ($sql !== null && $this->pdo->exec($sql . ' ' . $name) === false) {
+			throw new TransactionException($sql . ' failed.');
 		}
-
-		$this->pdo->exec($sql);
-	}
-
-	private function releaseSavepoint(string $name): void
-	{
-		if ($this->family === DatabaseFamily::SqlServer) {
-			return;
-		}
-
-		$this->pdo->exec('RELEASE SAVEPOINT ' . $name);
-	}
-
-	private function rollbackSavepoint(string $name): void
-	{
-		if ($this->family === DatabaseFamily::SqlServer) {
-			$this->pdo->exec('ROLLBACK TRANSACTION ' . $name);
-
-			return;
-		}
-
-		$this->pdo->exec('ROLLBACK TO SAVEPOINT ' . $name);
 	}
 }

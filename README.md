@@ -53,6 +53,10 @@ $db->transaction(static function () use ($db): void {
 
 > **Integridade transacional:** `PdoConnection::transaction()` lança `TransactionException` se o callback encerrar a transação inesperadamente antes do commit (por exemplo via `rollBack()` manual no `PDO` ou DDL com commit implícito). Em MySQL/MariaDB, o `SchemaBuilder` recusa emitir DDL quando `isInTransaction() === true` (lançando `SchemaException` antes de enviar qualquer SQL).
 
+A abertura precisa ser confirmada antes de executar o callback. Se o PDO devolver `false` no commit, a operação lança `TransactionException`. A escrita pode já ter sido confirmada pelo servidor. Verifique o estado persistido antes de repetir a operação.
+
+Se a recuperação falhar, `getPrevious()` preserva a causa inicial e `$exception->rollbackFailure` informa o erro da reversão. Uma reversão de savepoint sem confirmação impede o commit da transação externa gerenciada pela mesma conexão, mesmo que o callback externo capture a exceção. Se o chamador abriu a transação diretamente no PDO, cabe a ele encerrá-la com segurança.
+
 ### Consultas e mutações em tabela física
 
 ```php

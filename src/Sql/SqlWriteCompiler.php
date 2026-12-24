@@ -200,7 +200,7 @@ final readonly class SqlWriteCompiler
 			if ($this->dialect->usesOutputClause()) {
 				$outputClause = ' OUTPUT ' . $this->compileOutputColumns('DELETED', $command->returning);
 			} else {
-				$returningClause = ' RETURNING ' . $this->compileReturningColumns($command->returning);
+				$returningClause = ' RETURNING ' . $this->compileReturningColumns($command->returning, SchemaNaming::tableName($tableName));
 			}
 		}
 
@@ -226,10 +226,14 @@ final readonly class SqlWriteCompiler
 	/**
 	 * @param list<string> $columns
 	 */
-	private function compileReturningColumns(array $columns): string
+	private function compileReturningColumns(array $columns, ?string $table = null): string
 	{
 		return implode(', ', array_map(
-			fn (string $col): string => $col === '*' ? '*' : $this->dialect->quoteIdentifier($col),
+			fn (string $col): string => $col === '*' ? '*' : (
+				$table !== null && $this->dialect->family() === DatabaseFamily::Sqlite
+					? $this->dialect->quoteQualified($table, $col)
+					: $this->dialect->quoteIdentifier($col)
+			),
 			$columns,
 		));
 	}

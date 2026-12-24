@@ -52,12 +52,10 @@ final class DialectContractTest extends TestCase
 	{
 		$db = Database::fromPdo(new PDO('sqlite::memory:'), insertReturning: false);
 		$db->sql('CREATE TABLE notes (id INTEGER PRIMARY KEY)');
-		try {
-			$db->execute(PersistenceCommand::insertDefaults('notes', ['id']));
-			self::fail('Returning is disabled.');
-		} catch (UnsupportedOperationException) {
-			self::assertSame(0, $db->table('notes')->select()->count());
-		}
+		$command = PersistenceCommand::insertDefaults('notes', ['id']);
+		self::assertSame([['id' => 1]], $db->execute($command)->rows);
+		$this->expectException(UnsupportedOperationException::class);
+		$db->writeExecutor()->compile($command);
 	}
 
 	public function testSqlServerBindsNestedParametersInPlaceholderOrder(): void

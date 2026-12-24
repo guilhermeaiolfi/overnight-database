@@ -54,7 +54,7 @@ final readonly class RepeatableUpdateFilter
 		}
 	}
 
-	private function validateExpression(ValueExpressionInterface $expression): void
+	public function validateExpression(ValueExpressionInterface $expression): void
 	{
 		if ($expression instanceof ColumnExpr) {
 			if ($expression->qualifier === null || $expression->qualifier === $this->tableQualifier) {

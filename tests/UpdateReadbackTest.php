@@ -37,7 +37,7 @@ final class UpdateReadbackTest extends TestCase
 		self::assertNull($update->execute()->matchedRows);
 		self::assertNull($db->execute($update->toCommand())->matchedRows);
 		$this->expectException(UnsupportedOperationException::class);
-		$db->execute($update->returning('id')->toCommand());
+		$update->returning('id')->toSql();
 	}
 
 	public function testNativeUpdateUsesActualKeysAndReadsStoredValuesAfterTriggers(): void
@@ -146,7 +146,7 @@ final class UpdateReadbackTest extends TestCase
 		$connection->expects(self::exactly(2))->method('fetchAll')->willReturnCallback(
 			static function (string $sql, array $params): array {
 				self::assertStringEndsWith('FOR UPDATE', $sql);
-				if (str_contains($sql, 'LIMIT')) {
+				if (str_contains($sql, 'ORDER BY')) {
 					self::assertStringContainsString('WHERE `app_notes`.`status` = ? OR `app_notes`.`status` = ?', $sql);
 					self::assertSame(['draft', 'new'], array_slice($params, 0, 2));
 
@@ -185,12 +185,12 @@ final class UpdateReadbackTest extends TestCase
 		self::assertSame([], $result->rows);
 	}
 
-	public function testTooManyParametersAbortsBeforeAnyUpdate(): void
+	public function testOversizedMariaDbGuardAbortsBeforeAnyUpdate(): void
 	{
 		$connection = $this->lockingConnection();
-		$connection->expects(self::once())->method('fetchAll')->willReturn(array_fill(0, 65535, ['id' => 1]));
+		$connection->expects(self::once())->method('fetchAll')->willReturn(array_map(static fn (int $id) => ['id' => $id], range(1, 65535)));
 		$connection->expects(self::never())->method('execute');
-		$db = new Database($connection, new MySqlDialect());
+		$db = new Database($connection, new MySqlDialect(DatabaseFamily::MariaDB));
 		$this->expectException(UnsupportedOperationException::class);
 		$db->execute(PersistenceCommand::update('notes', ['score' => 1], all: true, returning: ['id'])->readBackBy('id'));
 	}

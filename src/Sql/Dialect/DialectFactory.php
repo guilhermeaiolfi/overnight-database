@@ -34,8 +34,10 @@ final class DialectFactory
 			);
 		}
 
-		if ($family === DatabaseFamily::Sqlite && $insertReturning === null && $version !== null) {
-			$insertReturning = version_compare($version, '3.35.0', '>=');
+		if ($family === DatabaseFamily::Sqlite && $version !== null) {
+			$native = version_compare($version, '3.35.0', '>=');
+
+			return new SqliteDialect($insertReturning ?? $native, $native);
 		}
 
 		return self::forFamily($family, $insertReturning);

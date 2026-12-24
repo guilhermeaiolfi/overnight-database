@@ -10,8 +10,10 @@ use ON\Database\Schema\StorageTypeKind;
 
 final class SqliteDialect extends AbstractDialect
 {
-	public function __construct(private readonly bool $insertReturning = true)
-	{
+	public function __construct(
+		private readonly bool $insertReturning = true,
+		private readonly bool $writeReturning = true,
+	) {
 	}
 
 	public function family(): DatabaseFamily
@@ -31,12 +33,12 @@ final class SqliteDialect extends AbstractDialect
 
 	public function supportsUpdateReturning(): bool
 	{
-		return true;
+		return $this->writeReturning;
 	}
 
 	public function supportsDeleteReturning(): bool
 	{
-		return true;
+		return $this->writeReturning;
 	}
 
 	public function supportsOnConflictDoNothing(): bool

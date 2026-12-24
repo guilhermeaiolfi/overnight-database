@@ -29,6 +29,7 @@ final readonly class PersistenceCommand implements WriteCommand
 		public array $returning = [],
 		public ?array $conflictColumns = null,
 		public ?string $generatedIdColumn = null,
+		public ?WriteIdentity $identity = null,
 	) {
 		if (trim($table) === '') {
 			throw new InvalidArgumentException('Table name cannot be empty.');
@@ -119,7 +120,16 @@ final readonly class PersistenceCommand implements WriteCommand
 		);
 	}
 
-	/** Request the final projection of an UPDATE by a stable, non-null unique key. */
+	/** Supply trusted schema metadata without changing the projection or filters. */
+	public function withIdentity(WriteIdentity $identity): self
+	{
+		return new self(
+			$this->operation, $this->table, $this->values, $this->conditions, $this->all,
+			$this->returning, $this->conflictColumns, $this->generatedIdColumn, $identity,
+		);
+	}
+
+	/** @deprecated Use ordinary execute(), optionally supplying withIdentity(). */
 	public function readBackBy(string ...$columns): UpdateReadback
 	{
 		return new UpdateReadback($this, array_values($columns));

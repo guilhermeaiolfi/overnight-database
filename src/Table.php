@@ -6,7 +6,9 @@ namespace ON\Database;
 
 use InvalidArgumentException;
 use ON\Database\Exception\UnsupportedOperationException;
+use ON\Database\Query\Condition\ConditionInterface;
 use ON\Database\Query\DeleteBuilder;
+use ON\Database\Query\FilteredTable;
 use ON\Database\Query\Expression\AliasedExpr;
 use ON\Database\Query\Expression\ColumnExpr;
 use ON\Database\Query\Expression\ValueExpressionInterface;
@@ -63,6 +65,15 @@ final readonly class Table
 	public function field(string $column): ColumnExpr
 	{
 		return new ColumnExpr($column, $this->alias ?? SchemaNaming::tableName($this->qualifiedName()));
+	}
+
+	public function where(string|ConditionInterface $column, mixed $value = null): FilteredTable
+	{
+		if (func_num_args() !== (is_string($column) ? 2 : 1)) {
+			throw new InvalidArgumentException('Pass a condition or a column and its value.');
+		}
+
+		return new FilteredTable($this, is_string($column) ? $this->field($column)->eq($value) : $column);
 	}
 
 	public function select(ValueExpressionInterface|AliasedExpr|string ...$columns): SelectBuilder

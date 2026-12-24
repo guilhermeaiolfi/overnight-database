@@ -175,7 +175,7 @@ A opção `subquery` recebe cada builder aninhado, inclusive a fonte derivada. A
 
 ### Escrita unificada e proteção contra mutações sem filtro
 
-Para criar uma linha inteiramente preenchida pelo banco, use `$db->execute(\ON\Database\Query\Write\PersistenceCommand::insertDefaults('notes'))`. O argumento opcional `returning` aceita colunas em dialetos com suporte a retorno. O método `insert()` continua recusando um mapa vazio.
+Para criar uma linha inteiramente preenchida pelo banco, use `$db->execute(\ON\Database\Query\Write\PersistenceCommand::insertDefaults('notes'))`. O argumento opcional `returning` aceita colunas físicas. O método `insert()` continua recusando um mapa vazio.
 
 Todas as mutações (`insert`, `update`, `delete`) passam pelo `SqlWriteExecutor` e devolvem `WriteResult`.
 
@@ -197,7 +197,52 @@ $users->update(['active' => false])
 $users->delete()->all()->execute();
 ```
 
-Quando um INSERT usa `RETURNING`, `WriteResult::$generatedId` vem da coluna de identidade retornada, que por padrão é `id`. Se `returning()` omitir essa coluna, `generatedId` será `null` e o executor não consultará `lastInsertId()`. Para uma chave com outro nome físico, informe `generatedIdColumn` ao criar o comando.
+### Retorno de escritas individuais e coletivas
+
+```php
+$result = $db->table('images')
+    ->where('news_id', 10)
+    ->delete()
+    ->returning('id', 'status', 'path')
+    ->execute();
+
+$notes = $db->table('notes');
+$command = $notes->update(['state' => 'done'])
+    ->where($notes->state->eq('open'))
+    ->returning('state', 'stamp')
+    ->toCommand();
+$result = $db->execute($command);
+```
+
+O builder e `Database::execute()` usam a mesma execução. O DELETE devolve os valores anteriores das linhas removidas. INSERT e UPDATE devolvem os valores armazenados após os gatilhos imediatos. `rows` contém apenas a projeção física pedida ou a linha inteira com `'*'`. A ordem das linhas é livre. Inclua as chaves para correlacionar linhas. Os resultados dentro de uma transação são provisórios até o commit.
+
+Sem projeção, a escrita segue em uma instrução, sem ler o esquema nem abrir transação ou savepoint. `toSql()` continua compilando apenas SQL nativo e pode recusar uma projeção que `execute()` consegue atender em várias instruções.
+
+Quando precisa de uma chave, a biblioteca consulta a chave primária da tabela, respeitando o prefixo e o esquema. Se o mapeamento já conhece uma chave única, forneça os metadados no comando para evitar essa consulta. Exemplo com chave composta:
+
+```php
+use ON\Database\Query\Write\WriteIdentity;
+
+$command = $command->withIdentity(new WriteIdentity(['tenant_id', 'number']));
+$result = $db->execute($command);
+```
+
+Use `new WriteIdentity(['id'], autoIncrement: true)` se `lastInsertId()` identifica a chave simples gerada. A declaração garante uma tabela transacional e uma chave única, não nula e estável, inclusive em gatilhos. Os componentes devem ser inteiros ou strings em formato de armazenamento. Não reutilize identidades nem altere o esquema durante a operação. A biblioteca recusa atribuições à chave no UPDATE e reverte a escrita se a releitura não confirmar todas as identidades. Uma troca de registros que reutilize as mesmas chaves não é detectável. Tabelas temporárias que ocultam tabelas permanentes exigem metadados explícitos.
+
+- DELETE usa `RETURNING` ou `OUTPUT DELETED` quando disponível, sem descobrir chaves. O fallback captura os valores sob bloqueio e exige que a contagem removida coincida com a seleção.
+- INSERT aceita uma linha ou `insertDefaults()`. Captura a chave pelo retorno nativo, por valores fornecidos ou por uma identidade gerada confiável. Não infere intervalos de IDs. Para chaves compostas geradas sem retorno nativo, forneça outra chave única conhecida.
+- UPDATE obtém as chaves pelo retorno nativo no SQLite ≥ 3.35, PostgreSQL e SQL Server. O SQL Server restringe `OUTPUT` em tabelas com gatilhos habilitados. SQLite antigo sem retorno de UPDATE ou DELETE não oferece o bloqueio exigido pelo fallback.
+- No MySQL e MariaDB, UPDATE usa `SELECT ... FOR UPDATE` mesmo quando o dialeto aceita a sintaxe mas omite correspondências inalteradas. O DELETE sem retorno nativo usa o mesmo bloqueio. Exige InnoDB, filtros repetíveis sobre a própria linha e atribuições simples ou expressões determinísticas aceitas pelo validador. SQL livre, subconsultas e filtros externos são recusados. Os filtros originais e as chaves bloqueadas limitam a escrita, inclusive em READ COMMITTED. A releitura do UPDATE usa bloqueio e as chaves, pois o filtro inicial pode ter mudado.
+- `matchedRows` conta as linhas confirmadas em UPDATE e DELETE com projeção. `affectedRows` preserva a contagem do driver, inclusive com `FOUND_ROWS`. Um UPDATE sem mudança pode ter `affectedRows = 0` e ainda devolver linhas.
+- A operação composta usa transação ou savepoint. As releituras usam lotes de até 900 parâmetros para chaves usuais. Há uma única escrita na tabela alvo. Se as chaves adicionais ultrapassarem 65.535 parâmetros no MySQL, o executor carrega os pares ou tuplas em lotes numa tabela temporária InnoDB e a remove em `finally`. São necessários privilégios e configuração de replicação compatíveis com `CREATE TEMPORARY TABLE ... AS SELECT`. Uma recusa do servidor interrompe a operação. MariaDB recusa o excesso antes da escrita. O comando original precisa caber sozinho nos limites do driver. O resultado e as chaves ficam em memória.
+
+`readBackBy()` permanece para compatibilidade. Os métodos individuais abaixo continuam disponíveis para contratos específicos, como pós-condições ou várias chaves alternativas. Veja também o [contrato proposto para ON\Data](ON_DATA_HANDOFF.md).
+
+Para exigir que todas as linhas ainda satisfaçam um filtro após o UPDATE, use `$update->readBackBy('id')->requiring($conditions)`. Passe uma `ConditionList` ou uma função que devolve essa lista. A função só é chamada se houver chaves, uma vez após a escrita e antes do primeiro lote de releitura. O filtro inicial continua valendo somente para a seleção e a escrita.
+
+Se alguma linha ficar fora do filtro final, a operação reverte o UPDATE e lança `ReadbackConditionException`. Só nesse caso é feita uma consulta adicional das chaves ausentes para distinguir a perda de visibilidade de uma mudança de identidade. Uma chave que desapareceu continua causando `UnsafeWriteException`. Nenhum resultado parcial é publicado.
+
+Quando um INSERT usa `RETURNING`, `WriteResult::$generatedId` vem da coluna de identidade retornada, que por padrão é `id`. Se `returning()` omitir essa coluna, `generatedId` será `null` mesmo que o executor precise de `lastInsertId()` internamente para reler a linha. Para uma chave com outro nome físico, informe `generatedIdColumn` ao criar o comando.
 
 ```php
 use ON\Database\Query\Write\PersistenceCommand;
@@ -210,7 +255,7 @@ $result = $db->execute(PersistenceCommand::insert(
 ));
 ```
 
-`insertDefaults()` aceita o mesmo argumento. Em um INSERT sem `RETURNING`, o executor consulta `lastInsertId()` após uma escrita bem-sucedida. Passe `generatedIdColumn: null` para dispensar a busca pela identidade, com ou sem `RETURNING`.
+`insertDefaults()` aceita o mesmo argumento. Em um INSERT sem `RETURNING`, o executor consulta `lastInsertId()` após uma escrita bem-sucedida. Passe `generatedIdColumn: null` para dispensar essa busca quando não houver projeção.
 
 ### INSERT individual e retorno do estado final
 
@@ -246,33 +291,6 @@ Em uma transação ativa, `Database::executeUpdateByKey($command, $key, $postCon
 - No MySQL e no MariaDB, o fluxo padrão usa uma pré-leitura `FOR UPDATE`, um UPDATE com os filtros originais e a chave, e uma releitura `FOR UPDATE` quando solicitada. A pré-leitura exige filtros repetíveis sobre a linha alvo. SQL bruto nos filtros, subconsultas e expressões que consultem dados externos ou variem entre statements são recusados. A repetibilidade também depende da definição das colunas usadas. A releitura com bloqueio obtém a versão atual da linha alvo conforme o isolamento do banco. Subconsultas em pós-condições seguem o isolamento de suas próprias leituras. Versões do MariaDB com `innodb_snapshot_isolation` ativo podem devolver conflito ao tentar bloquear uma versão alterada desde o snapshot. O erro do banco é propagado. [MySQL: releitura sob REPEATABLE READ](https://dev.mysql.com/doc/refman/8.0/en/innodb-consistent-read.html) · [MySQL: bloqueio e subconsultas](https://dev.mysql.com/doc/refman/8.0/en/innodb-locking-reads.html)
 - Para conexões MySQL e MariaDB não persistentes criadas com `Database::connect()` e `ConnectionConfig::options` contendo `PDO::MYSQL_ATTR_FOUND_ROWS => true`, o driver informa as correspondências do UPDATE. Nesse caso a biblioteca usa somente o UPDATE e a releitura opcional. Os filtros do UPDATE são avaliados uma vez e podem usar subconsultas. O modo padrão se aplica a PDOs externos e conexões persistentes, para os quais a opção efetiva pode depender de como a conexão foi aberta.
 - No MyISAM, operações concorrentes podem alterar, remover ou substituir a linha entre os statements. O UPDATE continua condicionado à chave e aos filtros, mas a contagem obtida da pré-leitura e a linha relida podem refletir momentos distintos. O rollback também deixa a alteração aplicada. [MySQL: bloqueios de tabela](https://dev.mysql.com/doc/refman/8.0/en/lock-tables.html)
-
-### UPDATE coletivo com releitura por chave
-
-Quando precisar dos valores armazenados após os gatilhos imediatos, indique a projeção em `returning` e a chave física estável em `readBackBy()`.
-
-```php
-$notes = $db->table('notes');
-$update = $notes->update(['state' => 'published'])
-    ->where($notes->state->eq('draft'))
-    ->returning('id', 'state', 'db_stamp')
-    ->toCommand();
-
-$result = $db->execute($update->readBackBy('id'));
-```
-
-Também funciona com `PersistenceCommand::update(..., returning: ['state'])`. Para uma chave composta, use por exemplo `$update->readBackBy('tenant_id', 'number')`. A releitura retorna apenas a projeção pedida ou a linha completa com `'*'`. A ordem das linhas é livre. Inclua as chaves na projeção para correlacionar os resultados.
-
-O comando original continua disponível. `$db->execute($update)` e o `execute()` do builder usam uma única instrução e exigem suporte nativo para qualquer `returning` solicitado. Apenas `readBackBy()` pede uma operação composta, executada em transação própria ou em savepoint. Ela não tem uma representação em uma única string SQL.
-
-- Use uma tabela transacional e uma chave única, não nula, com componentes retornados como inteiros ou strings. Quem declara a chave garante a unicidade e a identidade estável durante a operação, inclusive nos gatilhos. Não há inspeção do esquema. Atribuir a uma coluna da chave é proibido. Chaves ausentes, duplicadas ou inesperadas na releitura causam reversão.
-- PostgreSQL, SQLite e SQL Server obtêm as chaves pelo `RETURNING` ou `OUTPUT` do UPDATE. Linhas suprimidas pelo banco e ausentes do retorno não entram no resultado. Aplicam-se as restrições de `OUTPUT` do SQL Server em tabelas com gatilhos.
-- MySQL e MariaDB exigem InnoDB ou garantias equivalentes, filtros repetíveis sobre a própria linha e valores de atribuição parametrizados. A seleção com `FOR UPDATE` define o conjunto. O UPDATE conserva os filtros e limita a escrita às chaves bloqueadas, inclusive sob READ COMMITTED. A releitura com bloqueio usa as chaves, pois o UPDATE pode ter alterado o filtro. A operação recusa o lote antes de escrever se a instrução excederia 65.535 parâmetros.
-- A escrita é um único UPDATE. A releitura pode usar vários SELECTs. No MySQL e no MariaDB, uma seleção inicial vazia dispensa a escrita. `matchedRows` conta as identidades confirmadas, incluindo correspondências sem mudança. `affectedRows` preserva a contagem do driver, inclusive com `FOUND_ROWS`. O resultado descreve o estado logo após esse comando, antes de eventuais escritas posteriores na mesma transação.
-
-Para exigir que todas as linhas ainda satisfaçam um filtro após o UPDATE, use `$update->readBackBy('id')->requiring($conditions)`. Passe uma `ConditionList` ou uma função que devolve essa lista. A função só é chamada se houver chaves, uma vez após a escrita e antes do primeiro lote de releitura. O filtro inicial continua valendo somente para a seleção e a escrita.
-
-Se alguma linha ficar fora do filtro final, a operação reverte o UPDATE e lança `ReadbackConditionException`. Só nesse caso é feita uma consulta adicional das chaves ausentes para distinguir a perda de visibilidade de uma mudança de identidade. Uma chave que desapareceu continua causando `UnsafeWriteException`. Nenhum resultado parcial é publicado.
 
 ### DELETE por chave com retorno
 
@@ -345,7 +363,7 @@ $schema->table('employees')->drop(ifExists: true);
 ## Política provisória de dialetos e limites da v1
 
 - **Default provisório para opções fora do dialeto** (decisão definitiva pendente em [DESIGN_DECISIONS.md](DESIGN_DECISIONS.md)): quando uma opção específica de dialeto (`engine`, `charset`, `collation`, `after()`, `first()`) não puder ser honrada pelo dialeto ativo, o compilador lança `UnsupportedDialectException`. Use `forFamily(DatabaseFamily|array $families, callable $callback)` para migrações multi-banco.
-- **Operações que afetam integridade:** `ignoreConflictOn()` em MySQL/MariaDB/SQL Server e `returning()` em dialetos sem suporte nativo lançam `UnsupportedOperationException` (nunca emitem `INSERT IGNORE` silencioso).
+- **Operações que afetam integridade:** `ignoreConflictOn()` em MySQL/MariaDB/SQL Server e planos de retorno sem garantias suficientes lançam `UnsupportedOperationException` (nunca emitem `INSERT IGNORE` silencioso).
 - **Cobertura por banco na v1:**
   - **SQLite:** execução real em memória (CRUD, transações, DDL suportado, inspeção, FK cascade). Operações DDL não suportadas nativamente sem rebuild (`ALTER COLUMN`, `ADD/DROP FOREIGN KEY` via `ALTER TABLE`, `CHANGE PRIMARY KEY`, `RENAME COLUMN` com troca de tipo) lançam `UnsupportedDialectException`.
   - **MySQL / MariaDB:** compilação SQL completa para migrações (incluindo `ENGINE`, `CHARSET`, `COLLATE`, `RENAME TABLE`, `CHANGE COLUMN`, `FIRST`/`AFTER`, PK/FK/índices), introspector via `INFORMATION_SCHEMA`, e guarda contra DDL em transação ativa.
@@ -361,7 +379,7 @@ O [mapa de testes do master](MASTER-TESTS.md) registra os contratos de origem e 
 - `StorageType::decimal(8)` conserva a precisão sem inventar uma escala. Sem precisão, PostgreSQL gera `NUMERIC`, MySQL e MariaDB geram `DECIMAL(10, 2)` e SQL Server gera `DECIMAL(18, 2)`. O atalho `ColumnBuilder::decimal()` continua com precisão 10 e escala 2 por padrão.
 - Em consultas e mutações, `app.users` com o prefixo `on_` identifica `app.on_users`. Use aliases distintos para tabelas homônimas em schemas diferentes. Pontos em aliases ou nomes de colunas permanecem parte do identificador.
 - Com PDO, a detecção de `INSERT RETURNING` considera a versão do SQLite e do MariaDB. A configuração explícita `insertReturning` tem precedência nesses drivers. SQL Server também aceita a desativação de `OUTPUT` no INSERT.
-- No MariaDB, o dialeto habilita `RETURNING` de tabela única por operação. As versões mínimas detectadas são 10.0.5 para DELETE, 10.5.0 para INSERT e 13.0.1 para UPDATE. O suporte à sintaxe não garante a contagem de correspondências. No MariaDB 13.0.2, um UPDATE que repete o valor existente pode devolver zero linhas mesmo com `FOUND_ROWS`. Use `executeUpdateByKey()` para distinguir esse caso de uma chave ausente. Consulte [MDEV-5092](https://jira.mariadb.org/browse/MDEV-5092) e [MDEV-41113](https://jira.mariadb.org/browse/MDEV-41113).
+- No MariaDB, o dialeto habilita `RETURNING` de tabela única por operação. As versões mínimas detectadas são 10.0.5 para DELETE, 10.5.0 para INSERT e 13.0.1 para UPDATE. O suporte à sintaxe não garante a contagem de correspondências. No MariaDB 13.0.2, um UPDATE que repete o valor existente pode devolver zero linhas mesmo com `FOUND_ROWS`. O executor comum usa bloqueio para distinguir esse caso de uma chave ausente. Consulte [MDEV-5092](https://jira.mariadb.org/browse/MDEV-5092) e [MDEV-41113](https://jira.mariadb.org/browse/MDEV-41113).
 - Nomes gerados para índices e chaves estrangeiras com mais de 63 bytes recebem um sufixo determinístico. Nomes explícitos e os nomes curtos existentes não mudam.
 
 ## Executando testes, análise estática e demonstração

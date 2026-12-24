@@ -16,6 +16,7 @@ use ON\Database\Query\Condition\LogicalCondition;
 use ON\Database\Query\Expr;
 use ON\Database\Query\SelectBuilder;
 use ON\Database\Query\Write\PersistenceCommand;
+use ON\Database\Query\Write\WriteIdentity;
 use ON\Database\Query\Write\WriteOperation;
 use ON\Database\Query\Write\WriteResult;
 use ON\Database\Schema\SchemaNaming;
@@ -45,6 +46,17 @@ final readonly class SqlWriteExecutor
 		bool $autoIncrement = false,
 		?string $sequence = null,
 	): WriteResult {
+		return $this->insertReturning($command, $uniqueKeys, $autoIncrement, $sequence);
+	}
+
+	/** @param list<list<string>> $uniqueKeys */
+	private function insertReturning(
+		PersistenceCommand $command,
+		array $uniqueKeys,
+		bool $autoIncrement,
+		?string $sequence,
+		?WriteIdentity $metadata = null,
+	): WriteResult {
 		if ($command->operation !== WriteOperation::INSERT) {
 			throw new InvalidArgumentException('An individual INSERT requires an INSERT command.');
 		}
@@ -53,9 +65,9 @@ final readonly class SqlWriteExecutor
 		}
 
 		$returning = in_array('*', $command->returning, true) ? ['*'] : array_values(array_unique($command->returning));
-		$identityColumn = $this->missingInsertIdentity($command);
+		$identityColumn = $this->missingInsertIdentity($command, $metadata);
 		$idOnly = $identityColumn !== null && $returning === [$identityColumn];
-		if ($identityColumn !== null) {
+		if ($metadata === null && $identityColumn !== null) {
 			array_unshift($uniqueKeys, [$identityColumn]);
 		}
 		foreach ($uniqueKeys as $columns) {
@@ -68,6 +80,12 @@ final readonly class SqlWriteExecutor
 		// SQL Server rejects OUTPUT without INTO on tables with enabled INSERT triggers.
 		$native = $this->dialect->supportsInsertReturning()
 			&& (! $this->dialect->usesOutputClause() || ($knownKey === [] && ! ($autoIncrement && $identityColumn !== null)));
+		if (! $native && $metadata?->autoIncrement && $this->dialect->family()->isMySqlFamily()
+			&& $knownKey !== [] && reset($knownKey) == 0
+		) {
+			// NO_AUTO_VALUE_ON_ZERO changes whether zero is literal or generates another id.
+			throw new UnsupportedOperationException('Omit the auto-increment key instead of supplying an ambiguous zero.');
+		}
 		$canUseLastId = $identityColumn !== null && ($autoIncrement || $sequence !== null);
 		if ($uniqueKeys === [] || (! $native && $knownKey === [] && ! $canUseLastId)) {
 			throw new UnsupportedOperationException('INSERT RETURNING requires a stable unique key for readback.');
@@ -80,14 +98,20 @@ final readonly class SqlWriteExecutor
 			($native && $idOnly) || (! $native && $canUseLastId) ? $identityColumn : null,
 		);
 
-		return $this->connection->transaction(function () use ($insert, $uniqueKeys, $native, $returning, $identityColumn, $idOnly, $sequence): WriteResult {
-			$write = $this->execute($insert, $sequence);
+		// A projected write verifies even an identity-only result after immediate triggers.
+		$shortcut = $metadata === null && $idOnly;
+		$resultColumn = $metadata === null ? $identityColumn : $command->generatedIdColumn;
+
+		return $this->connection->transaction(function () use (
+			$insert, $uniqueKeys, $native, $returning, $identityColumn, $shortcut, $sequence, $resultColumn, $metadata,
+		): WriteResult {
+			$write = $this->executeStatement($insert, $sequence);
 			if ($write->affectedRows === 0) {
 				return $write;
 			}
 			$this->requireAtMostOneRow($write->affectedRows, 'An INSERT');
 
-			if ($idOnly && $write->generatedId !== null) {
+			if ($shortcut && $write->generatedId !== null) {
 				return new WriteResult(1, $write->generatedId, [[$identityColumn => $write->generatedId]]);
 			}
 
@@ -108,12 +132,15 @@ final readonly class SqlWriteExecutor
 			if (count($rows) !== 1) {
 				throw new UnsafeWriteException('INSERT RETURNING could not re-read exactly one row by its unique key.');
 			}
-			$identity = $identityColumn === null ? null : ($rows[0][$identityColumn] ?? null);
-			if ($identityColumn !== null && ! is_int($identity) && ! is_string($identity)) {
+			if ($returning !== ['*'] && array_diff($returning, array_keys($rows[0])) !== []) {
+				throw new UnsafeWriteException('INSERT readback is missing requested columns.');
+			}
+			$identity = $resultColumn === null ? null : ($rows[0][$resultColumn] ?? null);
+			if ($metadata === null && $resultColumn !== null && ! is_int($identity) && ! is_string($identity)) {
 				throw new UnsafeWriteException('INSERT RETURNING could not retrieve the generated primary key.');
 			}
 
-			return new WriteResult(1, $identity, $rows);
+			return new WriteResult(1, is_int($identity) || is_string($identity) ? $identity : null, $rows);
 		});
 	}
 
@@ -123,6 +150,27 @@ final readonly class SqlWriteExecutor
 	}
 
 	public function execute(PersistenceCommand $command, ?string $sequence = null): WriteResult
+	{
+		if ($command->returning === []) {
+			return $this->executeStatement($command, $sequence);
+		}
+
+		if ($command->operation === WriteOperation::DELETE && $this->dialect->supportsDeleteReturning()) {
+			$write = $this->executeStatement($command);
+
+			return new WriteResult($write->affectedRows, rows: $write->rows, matchedRows: $write->affectedRows);
+		}
+
+		$identity = $command->identity ?? (new WriteIdentityResolver($this->connection, $this->dialect))->resolve($command->table);
+		if ($command->operation === WriteOperation::INSERT) {
+			return $this->insertReturning($command, [$identity->columns], $identity->autoIncrement, $sequence, $identity);
+		}
+
+		return (new ReturningExecutor($this->connection, $this->dialect, $this, $identity->columns))->execute($command);
+	}
+
+	/** @internal Execute exactly one already planned statement. */
+	public function executeStatement(PersistenceCommand $command, ?string $sequence = null): WriteResult
 	{
 		$fragment = $this->compiler->compile($command);
 
@@ -250,7 +298,7 @@ final readonly class SqlWriteExecutor
 				}
 			}
 
-			$write = $this->execute($delete);
+			$write = $this->executeStatement($delete);
 			$this->requireAtMostOneRow($write->affectedRows, 'A DELETE by key');
 			$rows = $write->affectedRows === 1 ? ($native ? $write->rows : $before) : [];
 			if ($rows !== [] && $projection !== ['*'] && array_diff($projection, array_keys($rows[0])) !== []) {
@@ -269,11 +317,19 @@ final readonly class SqlWriteExecutor
 			: PersistenceCommand::insert($command->table, $command->values, $returning, $command->conflictColumns, $identityColumn);
 	}
 
-	private function missingInsertIdentity(PersistenceCommand $command): ?string
+	private function missingInsertIdentity(PersistenceCommand $command, ?WriteIdentity $metadata): ?string
 	{
-		$identity = $command->generatedIdColumn;
-		if ($identity === null || (! in_array($identity, $command->returning, true) && ! in_array('*', $command->returning, true))) {
-			return null;
+		if ($metadata !== null) {
+			// The storage key can be required even if the projection omits it.
+			if (! $metadata->autoIncrement) {
+				return null;
+			}
+			$identity = $metadata->columns[0];
+		} else {
+			$identity = $command->generatedIdColumn;
+			if ($identity === null || (! in_array($identity, $command->returning, true) && ! in_array('*', $command->returning, true))) {
+				return null;
+			}
 		}
 		foreach ($command->values as $column => $value) {
 			if ($value !== null && $this->sameColumn($column, $identity)) {

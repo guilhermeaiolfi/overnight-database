@@ -8,7 +8,7 @@ use Closure;
 use InvalidArgumentException;
 use ON\Database\Database;
 use ON\Database\Query\Condition\ConditionList;
-use ON\Database\Sql\UpdateReadbackExecutor;
+use ON\Database\Sql\ReturningExecutor;
 
 /** A multi-statement UPDATE returning the stored values after immediate triggers. */
 final readonly class UpdateReadback implements WriteCommand
@@ -74,6 +74,8 @@ final readonly class UpdateReadback implements WriteCommand
 
 	public function executeOn(Database $database): WriteResult
 	{
-		return (new UpdateReadbackExecutor($database))->execute($this);
+		return (new ReturningExecutor(
+			$database->connection(), $database->dialect(), $database->writeExecutor(), $this->key, $this,
+		))->execute($this->update);
 	}
 }

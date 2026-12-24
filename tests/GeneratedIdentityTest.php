@@ -17,10 +17,22 @@ final class GeneratedIdentityTest extends TestCase
 	{
 		$connection = $this->createMock(ConnectionInterface::class);
 		$connection->method('family')->willReturn(DatabaseFamily::PostgreSQL);
-		$connection->expects(self::once())->method('fetchAll')->with(
-			'INSERT INTO "notes" DEFAULT VALUES RETURNING "id", "note_key"',
-			[],
-		)->willReturn([['id' => 900, 'note_key' => '0042']]);
+		$connection->method('transaction')->willReturnCallback(static fn (callable $work) => $work());
+		$connection->expects(self::exactly(3))->method('fetchAll')->willReturnCallback(
+			static function (string $sql): array {
+				if (str_contains($sql, 'pg_catalog.pg_constraint')) {
+					return [['attname' => 'note_key']];
+				}
+				if (str_starts_with($sql, 'INSERT')) {
+					self::assertSame('INSERT INTO "notes" DEFAULT VALUES RETURNING "note_key"', $sql);
+
+					return [['note_key' => '0042']];
+				}
+				self::assertStringContainsString('WHERE "notes"."note_key" = ?', $sql);
+
+				return [['id' => 900, 'note_key' => '0042']];
+			},
+		);
 		$connection->expects(self::never())->method('lastInsertId');
 
 		$result = (new Database($connection))->execute(PersistenceCommand::insertDefaults(
@@ -38,7 +50,10 @@ final class GeneratedIdentityTest extends TestCase
 	{
 		$connection = $this->createMock(ConnectionInterface::class);
 		$connection->method('family')->willReturn(DatabaseFamily::PostgreSQL);
-		$connection->expects(self::once())->method('fetchAll')->willReturn([['stamp' => 'inserted']]);
+		$connection->method('transaction')->willReturnCallback(static fn (callable $work) => $work());
+		$connection->expects(self::exactly(3))->method('fetchAll')->willReturn(
+			[['attname' => 'id']], [['id' => 1]], [['stamp' => 'inserted']],
+		);
 		$connection->expects(self::never())->method('lastInsertId');
 
 		$result = (new Database($connection))->table('notes')->insert(['title' => 'draft'])->returning('stamp')->execute();

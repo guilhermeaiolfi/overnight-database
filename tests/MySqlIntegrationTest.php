@@ -71,6 +71,58 @@ final class MySqlIntegrationTest extends TestCase
 		$this->tablesToCleanup = [];
 	}
 
+	public function testOrdinaryReturningUsesDiscoveredKeysAndPreservesScopes(): void
+	{
+		self::assertNotNull($this->db);
+		$db = $this->db;
+		$this->tablesToCleanup[] = 'images';
+		$name = $this->config->tablePrefix . 'images';
+		$db->sql("CREATE TABLE $name (image_id INT AUTO_INCREMENT PRIMARY KEY, news_id INT, status INT, path VARCHAR(20)) ENGINE=InnoDB");
+		$db->sql("CREATE TRIGGER {$name}_stamp BEFORE INSERT ON $name FOR EACH ROW SET NEW.status = 7");
+		$table = $db->table('images');
+		$insert = $table->insert(['news_id' => 10, 'path' => 'a'])->returning('status')->execute();
+		self::assertSame([['status' => 7]], $insert->rows);
+		self::assertNull($insert->generatedId);
+		$db->sql("INSERT INTO $name (news_id, path) VALUES (10, 'b'), (11, 'c')");
+		$update = $db->execute($table->where('news_id', 10)->update(['status' => 7])->returning('status')->toCommand());
+		self::assertSame(2, $update->matchedRows);
+		self::assertSame([['status' => 7], ['status' => 7]], $update->rows);
+		$delete = $table->where('news_id', 10)->delete()->returning('status', 'path')->execute();
+		self::assertSame(2, $delete->matchedRows);
+		self::assertEqualsCanonicalizing([['status' => 7, 'path' => 'a'], ['status' => 7, 'path' => 'b']], $delete->rows);
+		self::assertSame([['path' => 'c']], $table->select('path')->fetchAll());
+	}
+
+	public function testOversizeCompositeGuardStagesOneDeleteAndPreservesOuterRollback(): void
+	{
+		self::assertNotNull($this->db);
+		$db = $this->db;
+		if ($db->family() !== DatabaseFamily::MySQL) {
+			self::markTestSkipped('MySQL temporary key staging.');
+		}
+		$this->tablesToCleanup[] = 'large_set';
+		$name = $this->config->tablePrefix . 'large_set';
+		$db->sql("CREATE TABLE $name (a INT, b VARCHAR(8), PRIMARY KEY(a,b)) ENGINE=InnoDB");
+		$db->sql("INSERT INTO $name VALUES (0,'001')");
+		for ($step = 1; $step < 32768; $step *= 2) {
+			$db->sql("INSERT INTO $name SELECT a + $step, b FROM $name");
+		}
+		$rollback = new RuntimeException('rollback staged delete');
+		try {
+			$db->transaction(static function () use ($db, $rollback): void {
+				$before = self::sessionCounter($db, 'Com_delete');
+				$write = $db->table('large_set')->where('b', '001')->delete()->returning('a')->execute();
+				self::assertSame(32768, $write->affectedRows);
+				self::assertCount(32768, $write->rows);
+				self::assertSame($before + 1, self::sessionCounter($db, 'Com_delete'));
+				throw $rollback;
+			});
+		} catch (RuntimeException $error) {
+			self::assertSame($rollback, $error);
+		}
+		self::assertSame(32768, $db->table('large_set')->select()->count());
+	}
+
 	public function testNestedSelect(): void
 	{
 		self::assertNotNull($this->db);
@@ -204,7 +256,7 @@ final class MySqlIntegrationTest extends TestCase
 		$db = Database::fromPdo($pdo, $this->config->tablePrefix);
 		$db->sql('SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED');
 		$insert = static fn () => $other->sql("INSERT INTO $name VALUES (3, 0)");
-		$pdo->setAttribute(PDO::ATTR_STATEMENT_CLASS, [BeforeUpdateStatement::class, [$insert]]);
+		$pdo->setAttribute(PDO::ATTR_STATEMENT_CLASS, [BeforeWriteStatement::class, [$insert]]);
 
 		$table = $db->table('candidates');
 		$update = $table->update(['score' => 9])->where($table->id->gt(0))->returning('id')->toCommand();
@@ -213,6 +265,28 @@ final class MySqlIntegrationTest extends TestCase
 		self::assertSame(1, $result->affectedRows);
 		self::assertEqualsCanonicalizing([1, 2], array_column($result->rows, 'id'));
 		self::assertSame([9, 9, 0], array_column($other->fetchAll("SELECT score FROM $name ORDER BY id"), 'score'));
+	}
+
+	public function testLockedDeleteExcludesNewMatchesUnderReadCommitted(): void
+	{
+		self::assertNotNull($this->db);
+		$other = $this->db;
+		if ($other->dialect()->supportsDeleteReturning()) {
+			self::markTestSkipped('Requires the locking DELETE fallback.');
+		}
+		$this->tablesToCleanup[] = 'images';
+		$name = $this->config->tablePrefix . 'images';
+		$other->sql("CREATE TABLE $name (id INT PRIMARY KEY, news_id INT) ENGINE=InnoDB");
+		$other->sql("INSERT INTO $name VALUES (1, 10), (2, 11)");
+		$other->sql('SET SESSION innodb_lock_wait_timeout = 2');
+		$pdo = new PDO($this->config->dsn, $this->config->username, $this->config->password);
+		$db = Database::fromPdo($pdo, $this->config->tablePrefix);
+		$db->sql('SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED');
+		$insert = static fn () => $other->sql("INSERT INTO $name VALUES (3, 10)");
+		$pdo->setAttribute(PDO::ATTR_STATEMENT_CLASS, [BeforeWriteStatement::class, [$insert]]);
+		$write = $db->table('images')->where('news_id', 10)->delete()->returning('id')->execute();
+		self::assertSame([['id' => 1]], $write->rows);
+		self::assertSame([2, 3], array_column($other->fetchAll("SELECT id FROM $name ORDER BY id"), 'id'));
 	}
 
 	public function testUpdateReadbackRollsBackMovedKeyInsideCallerTransaction(): void
@@ -313,10 +387,10 @@ final class MySqlIntegrationTest extends TestCase
 		$command = PersistenceCommand::update('found_rows', ['score' => 8], returning: ['score']);
 		foreach ([[$default, 2, 0], [$optedIn, 1, 1], [$external, 2, 1], [$persistent, 2, 0]] as [$db, $selects, $affected]) {
 			$beforeSelect = self::sessionCounter($db, 'Com_select');
-			$beforeUpdate = self::sessionCounter($db, 'Com_update');
+			$beforeWrite = self::sessionCounter($db, 'Com_update');
 			$result = $db->transaction(static fn () => $db->executeUpdateByKey($command, ['id' => 1]));
 			self::assertSame($selects, self::sessionCounter($db, 'Com_select') - $beforeSelect);
-			self::assertSame(1, self::sessionCounter($db, 'Com_update') - $beforeUpdate);
+			self::assertSame(1, self::sessionCounter($db, 'Com_update') - $beforeWrite);
 			self::assertSame(1, $result->matchedRows);
 			self::assertSame($affected, $result->affectedRows);
 			self::assertSame([['score' => 8]], $result->rows);
@@ -533,17 +607,17 @@ final class MySqlIntegrationTest extends TestCase
 }
 
 /** Interleave a second connection only after the locking read has completed. */
-final class BeforeUpdateStatement extends PDOStatement
+final class BeforeWriteStatement extends PDOStatement
 {
-	protected function __construct(private readonly Closure $beforeUpdate)
+	protected function __construct(private readonly Closure $beforeWrite)
 	{
 	}
 
 	/** @param array<array-key, mixed>|null $params */
 	public function execute(?array $params = null): bool
 	{
-		if (str_starts_with($this->queryString, 'UPDATE ')) {
-			($this->beforeUpdate)();
+		if (str_starts_with($this->queryString, 'UPDATE ') || str_starts_with($this->queryString, 'DELETE ')) {
+			($this->beforeWrite)();
 		}
 
 		return parent::execute($params);

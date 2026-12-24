@@ -40,7 +40,9 @@ Ainda está em avaliação permitir avisos para opções de posição física co
 
 O ORM mantém o comando lógico durante o planejamento. Os behaviors podem contribuir valores e solicitar campos de retorno. Depois de resolver dependências e mapear campos, o ORM constrói o `PersistenceCommand` e converte o `WriteResult` em seu próprio resultado. O protótipo ainda traduz condições entre as bibliotecas e usa o compilador de consultas do ON Data para alguns filtros coletivos.
 
-O `PersistenceCommand` representa uma instrução. `readBackBy()` compõe um `UpdateReadback` a partir de um UPDATE com projeção e uma chave física estável. Ambos implementam `WriteCommand` e passam por `Database::execute()`. O comando simples segue direto ao `SqlWriteExecutor`. Apenas o comando composto constrói o executor de releitura e abre uma fronteira transacional. A biblioteca não consulta o esquema nem mantém estado de objetos do consumidor.
+A projeção do `PersistenceCommand` determina o trabalho de retorno. Sem projeção, o executor mantém a escrita simples. O compilador representa uma instrução SQL por vez. O executor pode capturar chaves nativamente, bloquear linhas e reler o estado final. O ORM fornece `WriteIdentity` ou o executor consulta a chave primária sob demanda. Não há cache de esquema que possa sobreviver a DDL externo.
+
+As leituras e a carga de chaves temporárias podem ser divididas. Dividir UPDATE ou DELETE altera a visibilidade entre linhas, o momento de verificação de restrições e o comportamento de gatilhos por instrução. Por isso o executor mantém uma escrita na tabela alvo e falha se não puder preservar a seleção. A transação ou o savepoint inclui a verificação do resultado. O [plano de integração](ON_DATA_HANDOFF.md) separa o retorno físico da autorização e da publicação pelo ORM.
 
 ## Pendências de implementação
 

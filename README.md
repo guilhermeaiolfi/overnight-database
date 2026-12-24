@@ -214,7 +214,7 @@ $result = $db->execute(PersistenceCommand::insert(
 
 ### INSERT individual e retorno do estado final
 
-Use `Database::executeInsert($command, $uniqueKeys, $autoIncrement)` com `PersistenceCommand::insert()` ou `insertDefaults()`. Informe as chaves únicas declaradas como listas de nomes físicos, com a chave primária primeiro. Os valores de chave fornecidos devem ser escalares já convertidos para os tipos de armazenamento. A chave escolhida para a releitura deve identificar a linha durante toda a operação, inclusive após os gatilhos.
+Use `Database::executeInsert($command, $uniqueKeys, $autoIncrement, $sequence)` com `PersistenceCommand::insert()` ou `insertDefaults()`. Informe as chaves únicas declaradas como listas de nomes físicos, com a chave primária primeiro. Os valores de chave fornecidos devem ser escalares já convertidos para os tipos de armazenamento. A chave escolhida para a releitura deve identificar a linha durante toda a operação, inclusive após os gatilhos.
 
 ```php
 $insert = PersistenceCommand::insert(
@@ -227,6 +227,8 @@ $created = $db->executeInsert($insert, [['note_key'], ['slug']], autoIncrement: 
 ```
 
 Inclua em `returning` todas as colunas físicas necessárias, inclusive a chave primária a recuperar. `'*'` devolve a linha completa. Passe `generatedIdColumn: null` se a chave foi informada ou se ela é composta. Use `autoIncrement: true` somente quando `lastInsertId()` identifica a chave primária simples gerada por esse INSERT no driver em uso.
+
+Quando o driver recupera a chave gerada por uma sequência nomeada, informe `sequence: 'notes_id_seq'`. No fallback, a sequência habilita `lastInsertId($sequence)` mesmo com `autoIncrement: false`. O SQLite aceita o retorno `'0'` como a chave inteira `0`. MySQL e MariaDB descartam `'0'` como ausência de identidade gerada.
 
 - Uma projeção vazia executa somente o INSERT e devolve a contagem de linhas. Quando a projeção pede apenas a identidade gerada, o retorno nativo ou `lastInsertId()` pode dispensar o SELECT. Uma chave textual gerada por padrão ou gatilho pode ser obtida pelo retorno nativo ou pela releitura com outra chave única conhecida.
 - Havendo outros campos na projeção, a releitura por chave obtém os valores após os gatilhos imediatos, inclusive no SQLite com `RETURNING`. MySQL e MariaDB usam uma releitura `FOR UPDATE`. O SQL Server pode usar a chave fornecida ou `lastInsertId()` para evitar `OUTPUT` quando o banco restringe seu uso com gatilhos.

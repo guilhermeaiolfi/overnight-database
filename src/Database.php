@@ -93,10 +93,15 @@ final class Database
 	 *
 	 * @param list<list<string>> $uniqueKeys Declared, stable physical keys, primary key first.
 	 * @param bool $autoIncrement Whether lastInsertId() identifies a missing primary key.
+	 * @param ?string $sequence Named sequence for lastInsertId() when using the fallback.
 	 */
-	public function executeInsert(PersistenceCommand $command, array $uniqueKeys, bool $autoIncrement = false): WriteResult
-	{
-		return $this->writeExecutor->executeInsert($command, $uniqueKeys, $autoIncrement);
+	public function executeInsert(
+		PersistenceCommand $command,
+		array $uniqueKeys,
+		bool $autoIncrement = false,
+		?string $sequence = null,
+	): WriteResult {
+		return $this->writeExecutor->executeInsert($command, $uniqueKeys, $autoIncrement, $sequence);
 	}
 
 	/**

@@ -39,8 +39,12 @@ final readonly class SqlWriteExecutor
 	}
 
 	/** @param list<list<string>> $uniqueKeys */
-	public function executeInsert(PersistenceCommand $command, array $uniqueKeys, bool $autoIncrement = false): WriteResult
-	{
+	public function executeInsert(
+		PersistenceCommand $command,
+		array $uniqueKeys,
+		bool $autoIncrement = false,
+		?string $sequence = null,
+	): WriteResult {
 		if ($command->operation !== WriteOperation::INSERT) {
 			throw new InvalidArgumentException('An individual INSERT requires an INSERT command.');
 		}
@@ -61,10 +65,10 @@ final readonly class SqlWriteExecutor
 		}
 
 		$knownKey = $this->findInsertKey($uniqueKeys, $command->values);
-		$canUseLastId = $autoIncrement && $identityColumn !== null;
 		// SQL Server rejects OUTPUT without INTO on tables with enabled INSERT triggers.
 		$native = $this->dialect->supportsInsertReturning()
-			&& (! $this->dialect->usesOutputClause() || ($knownKey === [] && ! $canUseLastId));
+			&& (! $this->dialect->usesOutputClause() || ($knownKey === [] && ! ($autoIncrement && $identityColumn !== null)));
+		$canUseLastId = $identityColumn !== null && ($autoIncrement || $sequence !== null);
 		if ($uniqueKeys === [] || (! $native && $knownKey === [] && ! $canUseLastId)) {
 			throw new UnsupportedOperationException('INSERT RETURNING requires a stable unique key for readback.');
 		}
@@ -76,8 +80,8 @@ final readonly class SqlWriteExecutor
 			($native && $idOnly) || (! $native && $canUseLastId) ? $identityColumn : null,
 		);
 
-		return $this->connection->transaction(function () use ($insert, $uniqueKeys, $native, $returning, $identityColumn, $idOnly): WriteResult {
-			$write = $this->execute($insert);
+		return $this->connection->transaction(function () use ($insert, $uniqueKeys, $native, $returning, $identityColumn, $idOnly, $sequence): WriteResult {
+			$write = $this->executeCommand($insert, $sequence);
 			if ($write->affectedRows === 0) {
 				return $write;
 			}
@@ -120,6 +124,11 @@ final readonly class SqlWriteExecutor
 
 	public function execute(PersistenceCommand $command): WriteResult
 	{
+		return $this->executeCommand($command);
+	}
+
+	private function executeCommand(PersistenceCommand $command, ?string $sequence = null): WriteResult
+	{
 		$fragment = $this->compiler->compile($command);
 
 		if ($command->returning !== []) {
@@ -139,8 +148,8 @@ final readonly class SqlWriteExecutor
 		$generatedId = null;
 
 		if ($command->operation === WriteOperation::INSERT && $command->generatedIdColumn !== null && $affected > 0) {
-			$lastId = $this->connection->lastInsertId();
-			if ($lastId !== false && $lastId !== '' && $lastId !== '0') {
+			$lastId = $this->connection->lastInsertId($sequence);
+			if ($lastId !== false && $lastId !== '' && ($lastId !== '0' || $this->dialect->family() === DatabaseFamily::Sqlite)) {
 				$generatedId = ctype_digit($lastId) && (string) (int) $lastId === $lastId ? (int) $lastId : $lastId;
 			}
 		}

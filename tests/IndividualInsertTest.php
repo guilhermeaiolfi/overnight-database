@@ -49,7 +49,12 @@ final class IndividualInsertTest extends TestCase
 			$connection->expects(self::once())->method('lastInsertId')->willReturn('42');
 		}
 		$insert = PersistenceCommand::insertDefaults('notes', returning: ['note_key'], generatedIdColumn: 'note_key');
-		$result = (new Database($connection))->executeInsert($insert, [['note_key']], autoIncrement: ! $native);
+		$result = (new Database($connection))->executeInsert(
+			$insert,
+			[['note_key']],
+			autoIncrement: ! $native,
+			sequence: $native ? 'notes_id_seq' : null,
+		);
 		$id = $native ? '0042' : 42;
 		self::assertSame(1, $result->affectedRows);
 		self::assertSame($id, $result->generatedId);
@@ -61,6 +66,55 @@ final class IndividualInsertTest extends TestCase
 	{
 		yield 'nativo' => [true];
 		yield 'fallback' => [false];
+	}
+
+	public function testNamedSequenceRecoversIdentityWithoutReadback(): void
+	{
+		$connection = $this->createMock(ConnectionInterface::class);
+		$connection->method('family')->willReturn(DatabaseFamily::MySQL);
+		$connection->method('transaction')->willReturnCallback(static fn (callable $write): mixed => $write());
+		$connection->expects(self::once())->method('execute')
+			->with('INSERT INTO `notes` (`title`) VALUES (?)', ['draft'])->willReturn(1);
+		$connection->expects(self::once())->method('lastInsertId')->with('notes_id_seq')->willReturn('42');
+		$connection->expects(self::never())->method('fetchAll');
+		$connection->expects(self::never())->method('fetchOne');
+		$insert = PersistenceCommand::insert('notes', ['title' => 'draft'], ['id']);
+
+		$result = (new Database($connection))->executeInsert($insert, [['id']], sequence: 'notes_id_seq');
+
+		self::assertSame(1, $result->affectedRows);
+		self::assertSame(42, $result->generatedId);
+		self::assertSame([['id' => 42]], $result->rows);
+	}
+
+	public function testSqliteFallbackReadsDefaultsForGeneratedRowIdZero(): void
+	{
+		$db = Database::fromPdo(new PDO('sqlite::memory:'), insertReturning: false);
+		$db->sql("CREATE TABLE notes (id INTEGER PRIMARY KEY, stamp TEXT DEFAULT '0007')");
+		$db->sql('INSERT INTO notes (id) VALUES (-1)');
+		$insert = PersistenceCommand::insertDefaults('notes', ['id', 'stamp']);
+
+		$result = $db->executeInsert($insert, [['id']], autoIncrement: true);
+
+		self::assertSame(1, $result->affectedRows);
+		self::assertSame(0, $result->generatedId);
+		self::assertSame([['id' => 0, 'stamp' => '0007']], $result->rows);
+	}
+
+	public function testMySqlZeroLastInsertIdCannotIdentifyRowForReadback(): void
+	{
+		$connection = $this->createMock(ConnectionInterface::class);
+		$connection->method('family')->willReturn(DatabaseFamily::MySQL);
+		$connection->method('transaction')->willReturnCallback(static fn (callable $write): mixed => $write());
+		$connection->expects(self::once())->method('execute')->willReturn(1);
+		$connection->expects(self::once())->method('lastInsertId')->willReturn('0');
+		$connection->expects(self::never())->method('fetchAll');
+		$connection->expects(self::never())->method('fetchOne');
+		$insert = PersistenceCommand::insertDefaults('notes', ['id', 'stamp']);
+
+		$this->expectException(UnsupportedOperationException::class);
+		$this->expectExceptionMessage('stable unique key');
+		(new Database($connection))->executeInsert($insert, [['id']], autoIncrement: true);
 	}
 
 	#[DataProvider('returningModes')]

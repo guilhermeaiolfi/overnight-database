@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace ON\Database;
 
 use ON\Database\Pdo\PdoConnection;
+use ON\Database\Query\Condition\ConditionList;
 use ON\Database\Query\Write\PersistenceCommand;
 use ON\Database\Query\Write\WriteResult;
 use ON\Database\Schema\Builder\SchemaBuilder;
@@ -85,6 +86,21 @@ final class Database
 	public function execute(PersistenceCommand $command): WriteResult
 	{
 		return $this->writeExecutor->execute($command);
+	}
+
+	/**
+	 * Updates a row by its unique, stable physical key in the current transaction.
+	 * Returning columns are read after the UPDATE using the key and optional postconditions.
+	 * Non-empty postconditions require a returning projection.
+	 *
+	 * @param array<string, bool|float|int|string> $key Physical columns and converted values.
+	 */
+	public function executeUpdateByKey(
+		PersistenceCommand $command,
+		array $key,
+		?ConditionList $postConditions = null,
+	): WriteResult {
+		return $this->writeExecutor->executeUpdateByKey($command, $key, $postConditions);
 	}
 
 	/**

@@ -8,14 +8,16 @@ use ON\Database\ConnectionInterface;
 use ON\Database\Database;
 use ON\Database\DatabaseFamily;
 use ON\Database\Exception\UnsupportedOperationException;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 final class LockingReadTest extends TestCase
 {
-	public function testLockAppliesToOneExecutionAndPreservesBindings(): void
+	#[DataProvider('lockingDialects')]
+	public function testLockAppliesToOneExecutionAndPreservesBindings(DatabaseFamily $family): void
 	{
 		$connection = $this->createMock(ConnectionInterface::class);
-		$connection->method('family')->willReturn(DatabaseFamily::PostgreSQL);
+		$connection->method('family')->willReturn($family);
 		$connection->method('isInTransaction')->willReturn(true);
 		$table = (new Database($connection))->table('notes', 'n');
 		$query = $table->select('id')->where($table->field('id')->eq(42), 'scope:id');
@@ -26,6 +28,14 @@ final class LockingReadTest extends TestCase
 
 		self::assertSame([['id' => 42]], $query->fetchAllForUpdate());
 		self::assertSame($sql, $query->toSql()->sql());
+	}
+
+	/** @return iterable<array{DatabaseFamily}> */
+	public static function lockingDialects(): iterable
+	{
+		yield [DatabaseFamily::PostgreSQL];
+		yield [DatabaseFamily::MySQL];
+		yield [DatabaseFamily::MariaDB];
 	}
 
 	public function testUnknownTransactionStateRefusesTheRead(): void

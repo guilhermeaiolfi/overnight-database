@@ -33,6 +33,7 @@ final class PdoConnection implements ConnectionInterface
 	private readonly array $statementOptions;
 
 	private int $transactionDepth = 0;
+	private bool $updateReportsMatchedRows = false;
 
 	/** An indeterminate inner transaction must prevent enclosing callbacks from committing. */
 	private ?TransactionException $rollbackOnly = null;
@@ -65,11 +66,17 @@ final class PdoConnection implements ConnectionInterface
 
 	public static function connect(ConnectionConfig $config): self
 	{
-		return new self(
+		$connection = new self(
 			new PDO($config->dsn, $config->username, $config->password, $config->options),
 			$config->tablePrefix,
 			$config->insertReturning,
 		);
+		// Persistent PDO handles can reuse a connection opened with different client flags.
+		$connection->updateReportsMatchedRows = $connection->family->isMySqlFamily()
+			&& ($config->options[PDO::MYSQL_ATTR_FOUND_ROWS] ?? false) === true
+			&& $connection->pdo->getAttribute(PDO::ATTR_PERSISTENT) === false;
+
+		return $connection;
 	}
 
 	public static function sqliteMemory(string $tablePrefix = '', bool $enableForeignKeys = true): self
@@ -95,6 +102,12 @@ final class PdoConnection implements ConnectionInterface
 	public function nativeDriver(): PDO
 	{
 		return $this->pdo;
+	}
+
+	/** Whether connect() established MySQL found-row counting for UPDATE. */
+	public function updateReportsMatchedRows(): bool
+	{
+		return $this->updateReportsMatchedRows;
 	}
 
 	public function serverVersion(): ?string

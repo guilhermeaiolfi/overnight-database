@@ -110,7 +110,7 @@ Notas importantes sobre leitura:
 
 ### Leitura com bloqueio
 
-Dentro de uma transação, `fetchAllForUpdate()` lê e bloqueia as linhas até o fim da transação. Faça a escrita dependente dessa leitura na mesma conexão, antes de sair do callback.
+`fetchAllForUpdate()` exige uma transação ativa e executa `SELECT ... FOR UPDATE`. No PostgreSQL e com InnoDB, as linhas selecionadas ficam bloqueadas até o fim da transação. Faça a escrita dependente dessa leitura na mesma conexão, antes de sair do callback.
 
 ```php
 $db->transaction(static function () use ($users): void {
@@ -122,7 +122,7 @@ $db->transaction(static function () use ($users): void {
 });
 ```
 
-O bloqueio vale só para essa execução do SELECT. Use uma tabela física e suas colunas, sem JOIN, DISTINCT, agrupamento ou HAVING. O compilador aceita PostgreSQL, MySQL e MariaDB. Em MySQL e MariaDB, cada leitura com resultado também executa `SHOW CREATE TABLE` para confirmar que a tabela usa InnoDB. Se não puder confirmar o mecanismo ou a transação ativa, a biblioteca lança `UnsupportedOperationException`. Não presuma que uma consulta vazia impeça inserções concorrentes.
+O bloqueio vale só para essa execução do SELECT. Use uma tabela física e suas colunas, sem JOIN, DISTINCT, agrupamento ou HAVING. O compilador aceita PostgreSQL, MySQL e MariaDB. No MySQL e no MariaDB, o mecanismo da tabela determina a duração e o alcance dos bloqueios. No MyISAM, outras conexões podem escrever entre statements e o rollback deixa as escritas feitas na tabela. Uma leitura vazia pode permitir inserções concorrentes, dependendo do isolamento e dos índices. [MySQL: leituras com bloqueio](https://dev.mysql.com/doc/refman/8.0/en/innodb-locking-reads.html) · [MySQL: MyISAM](https://dev.mysql.com/doc/refman/8.0/en/myisam-storage-engine.html)
 
 ### Subconsultas, tabelas derivadas e janelas
 
@@ -212,6 +212,19 @@ $result = $db->execute(PersistenceCommand::insert(
 
 `insertDefaults()` aceita o mesmo argumento. Em um INSERT sem `RETURNING`, o executor consulta `lastInsertId()` após uma escrita bem-sucedida. Passe `generatedIdColumn: null` para dispensar a busca pela identidade, com ou sem `RETURNING`.
 
+### UPDATE por chave e releitura do estado final
+
+Em uma transação ativa, `Database::executeUpdateByKey($command, $key, $postConditions)` acrescenta a chave aos filtros do `PersistenceCommand::update()` e executa a escrita. Passe um mapa não vazio de colunas físicas para valores escalares já convertidos e compatíveis com os tipos das colunas. A chave deve ser única na tabela e manter a identidade durante a operação. Atribuições diretas a colunas da chave são recusadas. Um resultado com mais de uma linha lança `UnsafeWriteException`. Deixe a exceção encerrar a transação para reverter eventuais alterações quando o mecanismo oferecer rollback.
+
+`WriteResult::$matchedRows` indica se o UPDATE encontrou a linha (0 ou 1). `affectedRows` é a contagem nativa do driver. O MySQL e o MariaDB podem devolver `matchedRows = 1` e `affectedRows = 0` quando o valor fica igual. Os resultados de `execute()` têm `matchedRows = null`.
+
+`returning` aceita os nomes físicos das colunas ou `'*'`. Havendo correspondência e projeção, a releitura usa a chave e as `postConditions`, avaliadas após o UPDATE e seus gatilhos imediatos. Os filtros anteriores são usados na escrita. Se a chave sumir ou as pós-condições falharem, `matchedRows` permanece 1 e `rows` fica vazio. Uma projeção vazia dispensa a releitura e exige pós-condições vazias ou omitidas.
+
+- SQLite, PostgreSQL e SQL Server executam o UPDATE direto e fazem uma leitura adicional quando há correspondência e projeção. A contagem depende do UPDATE principal. Um gatilho que suprima a operação pode produzir zero mesmo quando a linha satisfaz o filtro. No SQL Server, a sessão e os gatilhos precisam disponibilizar ao PDO a contagem do UPDATE principal. Use tabelas físicas com gatilhos que preservem a identidade da linha. [SQLite: contagem de escritas](https://www.sqlite.org/c3ref/changes.html) · [PostgreSQL: contagem de UPDATE](https://www.postgresql.org/docs/current/sql-update.html#SQL-UPDATE-OUTPUTS) · [Microsoft: PDOStatement::rowCount](https://learn.microsoft.com/en-us/sql/connect/php/pdostatement-rowcount)
+- No MySQL e no MariaDB, o fluxo padrão usa uma pré-leitura `FOR UPDATE`, um UPDATE com os filtros originais e a chave, e uma releitura `FOR UPDATE` quando solicitada. A pré-leitura exige filtros repetíveis sobre a linha alvo. SQL bruto nos filtros, subconsultas e expressões que consultem dados externos ou variem entre statements são recusados. A repetibilidade também depende da definição das colunas usadas. A releitura com bloqueio obtém a versão atual da linha alvo conforme o isolamento do banco. Subconsultas em pós-condições seguem o isolamento de suas próprias leituras. Versões do MariaDB com `innodb_snapshot_isolation` ativo podem devolver conflito ao tentar bloquear uma versão alterada desde o snapshot. O erro do banco é propagado. [MySQL: releitura sob REPEATABLE READ](https://dev.mysql.com/doc/refman/8.0/en/innodb-consistent-read.html) · [MySQL: bloqueio e subconsultas](https://dev.mysql.com/doc/refman/8.0/en/innodb-locking-reads.html)
+- Para conexões MySQL e MariaDB não persistentes criadas com `Database::connect()` e `ConnectionConfig::options` contendo `PDO::MYSQL_ATTR_FOUND_ROWS => true`, o driver informa as correspondências do UPDATE. Nesse caso a biblioteca usa somente o UPDATE e a releitura opcional. Os filtros do UPDATE são avaliados uma vez e podem usar subconsultas. O modo padrão se aplica a PDOs externos e conexões persistentes, para os quais a opção efetiva pode depender de como a conexão foi aberta.
+- No MyISAM, operações concorrentes podem alterar, remover ou substituir a linha entre os statements. O UPDATE continua condicionado à chave e aos filtros, mas a contagem obtida da pré-leitura e a linha relida podem refletir momentos distintos. O rollback também deixa a alteração aplicada. [MySQL: bloqueios de tabela](https://dev.mysql.com/doc/refman/8.0/en/lock-tables.html)
+
 ### Schema, DDL e inspeção após DDL
 
 Uma única forma de declarar tabelas, colunas, índices e chaves estrangeiras via `$db->schema()->table('...')`:
@@ -288,6 +301,7 @@ O [mapa de testes do master](MASTER-TESTS.md) registra os contratos de origem e 
 - `StorageType::decimal(8)` conserva a precisão sem inventar uma escala. Sem precisão, PostgreSQL gera `NUMERIC`, MySQL e MariaDB geram `DECIMAL(10, 2)` e SQL Server gera `DECIMAL(18, 2)`. O atalho `ColumnBuilder::decimal()` continua com precisão 10 e escala 2 por padrão.
 - Em consultas e mutações, `app.users` com o prefixo `on_` identifica `app.on_users`. Use aliases distintos para tabelas homônimas em schemas diferentes. Pontos em aliases ou nomes de colunas permanecem parte do identificador.
 - Com PDO, a detecção de `INSERT RETURNING` considera a versão do SQLite e do MariaDB. A configuração explícita `insertReturning` tem precedência nesses drivers. SQL Server também aceita a desativação de `OUTPUT` no INSERT.
+- No MariaDB, o dialeto habilita `RETURNING` de tabela única por operação. As versões mínimas detectadas são 10.0.5 para DELETE, 10.5.0 para INSERT e 13.0.1 para UPDATE. O suporte à sintaxe não garante a contagem de correspondências. No MariaDB 13.0.2, um UPDATE que repete o valor existente pode devolver zero linhas mesmo com `FOUND_ROWS`. Use `executeUpdateByKey()` para distinguir esse caso de uma chave ausente. Consulte [MDEV-5092](https://jira.mariadb.org/browse/MDEV-5092) e [MDEV-41113](https://jira.mariadb.org/browse/MDEV-41113).
 - Nomes gerados para índices e chaves estrangeiras com mais de 63 bytes recebem um sufixo determinístico. Nomes explícitos e os nomes curtos existentes não mudam.
 
 ## Executando testes, análise estática e demonstração

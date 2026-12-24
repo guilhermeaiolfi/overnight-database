@@ -17,7 +17,6 @@ use ON\Database\Query\Expression\ColumnExpr;
 use ON\Database\Query\Expression\RawExpr;
 use ON\Database\Query\Expression\ValueExpressionInterface;
 use ON\Database\Query\Sort\Sort;
-use ON\Database\Schema\SchemaNaming;
 use ON\Database\Sql\Dialect\DialectInterface;
 use ON\Database\Sql\SqlFragment;
 use ON\Database\Sql\SqlSelectCompiler;
@@ -206,7 +205,7 @@ final class SelectBuilder
 	}
 
 	/**
-	 * Read the current rows of a base table and lock them until the transaction ends.
+	 * Read the current rows of a base table using SELECT FOR UPDATE.
 	 *
 	 * @return list<array<string, mixed>>
 	 */
@@ -217,20 +216,7 @@ final class SelectBuilder
 			throw new UnsupportedOperationException('A locking read requires an active transaction.');
 		}
 
-		$rows = $this->connection->fetchAll($fragment->sql(), $fragment->parameters());
-		if ($rows !== [] && $this->dialect->family()->isMySqlFamily()) {
-			// Inspect the actual table after the SELECT has acquired its metadata lock.
-			$table = SchemaNaming::qualifyTable($this->table, $this->connection->tablePrefix());
-			$name = $this->dialect->quoteQualified(...explode('.', $table));
-			$definition = $this->connection->fetchOne('SHOW CREATE TABLE ' . $name)['Create Table'] ?? null;
-			if (! is_string($definition) || preg_match_all('/^\) ENGINE=(\w+)(?:\s|$)/mi', $definition, $engines) !== 1
-				|| strcasecmp($engines[1][0], 'InnoDB') !== 0
-			) {
-				throw new UnsupportedOperationException('A MySQL locking read requires an InnoDB table.');
-			}
-		}
-
-		return $rows;
+		return $this->connection->fetchAll($fragment->sql(), $fragment->parameters());
 	}
 
 	/**

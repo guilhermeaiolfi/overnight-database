@@ -9,12 +9,17 @@ use ON\Database\Database;
 use ON\Database\DatabaseFamily;
 use ON\Database\Exception\QueryExecutionException;
 use ON\Database\Exception\SchemaException;
+use ON\Database\Exception\TransactionException;
 use ON\Database\Exception\UnsupportedOperationException;
+use ON\Database\Query\Condition\ConditionList;
+use ON\Database\Query\Expr;
 use ON\Database\Query\Write\PersistenceCommand;
 use ON\Database\Schema\Builder\TableBlueprint;
 use ON\Database\Schema\ForeignKeyAction;
+use PDO;
 use PDOException;
 use PHPUnit\Framework\TestCase;
+use RuntimeException;
 
 /**
  * Optional real MySQL/MariaDB integration test.
@@ -93,6 +98,7 @@ final class MySqlIntegrationTest extends TestCase
 		$other = Database::connect($this->config);
 		$other->sql('SET SESSION innodb_lock_wait_timeout = 1');
 		$otherTable = $other->table('locks');
+		self::allowCurrentLockingReadsAfterSnapshot($db);
 		$db->transaction(static function () use ($query, $otherTable): void {
 			self::assertSame([['score' => 7]], $query->fetchAll());
 			$otherTable->update(['score' => 8])->where($otherTable->field('id')->eq(1))->execute();
@@ -111,21 +117,201 @@ final class MySqlIntegrationTest extends TestCase
 		self::assertSame([['score' => 9]], $query->fetchAll());
 	}
 
-	public function testLockingReadRejectsNonTransactionalStorage(): void
+	public function testMyIsamAcceptsLockingReadAndKeyedUpdateWithoutTransactionalGuarantees(): void
 	{
 		self::assertNotNull($this->db);
 		$db = $this->db;
 		$this->tablesToCleanup[] = 'nontransactional';
 		$db->schema()->table('nontransactional')->create(static function (TableBlueprint $table): void {
 			$table->column('id')->int()->primary()->add();
+			$table->column('score')->int()->add();
 			$table->engine('MyISAM');
 		});
 		$table = $db->table('nontransactional');
-		$table->insert(['id' => 1])->execute();
+		$table->insert(['id' => 1, 'score' => 7])->execute();
+		$other = Database::connect($this->config)->table('nontransactional');
+		$rollback = new RuntimeException('Rollback MyISAM transaction');
 
-		$this->expectException(UnsupportedOperationException::class);
-		$this->expectExceptionMessage('requires an InnoDB table');
-		$db->transaction(static fn () => $table->select('id')->fetchAllForUpdate());
+		try {
+			$db->transaction(static function () use ($db, $table, $other, $rollback): void {
+				self::assertSame([['id' => 1]], $table->select('id')->fetchAllForUpdate());
+				$other->update(['score' => 8])->where($other->field('id')->eq(1))->execute();
+				$guard = new ConditionList();
+				$guard->add($table->field('score')->eq(8));
+				$result = $db->executeUpdateByKey(
+					PersistenceCommand::update('nontransactional', ['score' => 9], $guard, returning: ['score']),
+					['id' => 1],
+				);
+				self::assertSame(1, $result->matchedRows);
+				self::assertSame(1, $result->affectedRows);
+				self::assertSame([['score' => 9]], $result->rows);
+				throw $rollback;
+			});
+		} catch (RuntimeException $e) {
+			self::assertSame($rollback, $e);
+		}
+		self::assertSame([['score' => 9]], $table->select('score')->fetchAll());
+	}
+
+	public function testKeyedUpdateDistinguishesNoOpFromNoMatchAndBypassesOldSnapshot(): void
+	{
+		self::assertNotNull($this->db);
+		$db = $this->db;
+		$this->tablesToCleanup[] = 'guarded';
+		$db->schema()->table('guarded')->create(static function (TableBlueprint $table): void {
+			$table->column('id')->int()->primary()->add();
+			$table->column('score')->int()->add();
+			$table->engine('InnoDB');
+		});
+		$table = $db->table('guarded');
+		$table->insert(['id' => 1, 'score' => 7])->execute();
+		$other = Database::connect($this->config)->table('guarded');
+		$db->sql('SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+		self::allowCurrentLockingReadsAfterSnapshot($db);
+		$db->transaction(static function () use ($db, $table, $other): void {
+			self::assertSame([['score' => 7]], $table->select('score')->fetchAll());
+			$other->update(['score' => 8])->where($other->field('id')->eq(1))->execute();
+
+			$guard = new ConditionList();
+			$guard->add($table->field('score')->eq(8), 'scope:score');
+			$command = PersistenceCommand::update('guarded', ['score' => 8], $guard, returning: ['score']);
+			$noOp = $db->executeUpdateByKey($command, ['id' => 1]);
+			self::assertSame(1, $noOp->matchedRows);
+			self::assertSame(0, $noOp->affectedRows);
+			self::assertSame([['score' => 8]], $noOp->rows);
+
+			$update = PersistenceCommand::update('guarded', ['score' => 9], $guard, returning: ['*']);
+			$after = new ConditionList();
+			$after->add($table->field('score')->eq(9));
+			$changed = $db->executeUpdateByKey($update, ['id' => 1], $after);
+			self::assertSame(1, $changed->matchedRows);
+			self::assertSame(1, $changed->affectedRows);
+			self::assertSame([['id' => 1, 'score' => 9]], $changed->rows);
+			$miss = $db->executeUpdateByKey($command, ['id' => 1]);
+			self::assertSame(0, $miss->matchedRows);
+			self::assertSame(0, $miss->affectedRows);
+			self::assertSame([], $miss->rows);
+		});
+	}
+
+	public function testKeyedUpdateCountsStatementsWithExplicitFoundRows(): void
+	{
+		self::assertNotNull($this->db);
+		$default = $this->db;
+		$this->tablesToCleanup[] = 'found_rows';
+		$default->schema()->table('found_rows')->create(static function (TableBlueprint $table): void {
+			$table->column('id')->int()->primary()->add();
+			$table->column('score')->int()->add();
+			$table->engine('InnoDB');
+		});
+		$default->table('found_rows')->insert(['id' => 1, 'score' => 8])->execute();
+		$options = [PDO::MYSQL_ATTR_FOUND_ROWS => true];
+		$optedIn = Database::connect(new ConnectionConfig(
+			$this->config->dsn,
+			$this->config->username,
+			$this->config->password,
+			$options,
+			$this->config->tablePrefix,
+		));
+		$external = Database::fromPdo(
+			new PDO($this->config->dsn, $this->config->username, $this->config->password, $options),
+			$this->config->tablePrefix,
+		);
+		$persistentOptions = [PDO::ATTR_PERSISTENT => $this->config->tablePrefix];
+		$pooled = Database::fromPdo(new PDO($this->config->dsn, $this->config->username, $this->config->password, $persistentOptions));
+		$persistent = Database::connect(new ConnectionConfig(
+			$this->config->dsn,
+			$this->config->username,
+			$this->config->password,
+			$persistentOptions + $options,
+			$this->config->tablePrefix,
+		));
+		self::assertSame($pooled->fetchOne('SELECT CONNECTION_ID() AS id'), $persistent->fetchOne('SELECT CONNECTION_ID() AS id'));
+
+		$command = PersistenceCommand::update('found_rows', ['score' => 8], returning: ['score']);
+		foreach ([[$default, 2, 0], [$optedIn, 1, 1], [$external, 2, 1], [$persistent, 2, 0]] as [$db, $selects, $affected]) {
+			$beforeSelect = self::sessionCounter($db, 'Com_select');
+			$beforeUpdate = self::sessionCounter($db, 'Com_update');
+			$result = $db->transaction(static fn () => $db->executeUpdateByKey($command, ['id' => 1]));
+			self::assertSame($selects, self::sessionCounter($db, 'Com_select') - $beforeSelect);
+			self::assertSame(1, self::sessionCounter($db, 'Com_update') - $beforeUpdate);
+			self::assertSame(1, $result->matchedRows);
+			self::assertSame($affected, $result->affectedRows);
+			self::assertSame([['score' => 8]], $result->rows);
+		}
+
+		$guard = new ConditionList();
+		$guard->add(Expr::rawCondition('EXISTS (SELECT 1 FROM (SELECT ? AS allowed) AS permission WHERE allowed = 1)', [1]));
+		$guarded = PersistenceCommand::update('found_rows', ['score' => 9], $guard, returning: ['score']);
+		$optedIn->transaction(static function () use ($optedIn, $guarded): void {
+			$result = $optedIn->executeUpdateByKey($guarded, ['id' => 1]);
+			self::assertSame(1, $result->matchedRows);
+			self::assertSame([['score' => 9]], $result->rows);
+			$before = self::sessionCounter($optedIn, 'Com_select');
+			$missing = $optedIn->executeUpdateByKey($guarded, ['id' => 2]);
+			self::assertSame($before, self::sessionCounter($optedIn, 'Com_select'));
+			self::assertSame(0, $missing->matchedRows);
+			self::assertSame(0, $missing->affectedRows);
+			self::assertSame([], $missing->rows);
+		});
+	}
+
+	public function testMariaDbSnapshotConflictPropagatesFromKeyedUpdate(): void
+	{
+		self::assertNotNull($this->db);
+		$db = $this->db;
+		if (! self::hasInnoDbSnapshotIsolation($db)) {
+			self::markTestSkipped('Requires MariaDB with innodb_snapshot_isolation.');
+		}
+		$db->sql('SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+		$db->sql('SET SESSION innodb_snapshot_isolation = ON');
+		$this->tablesToCleanup[] = 'snapshot_conflict';
+		$db->schema()->table('snapshot_conflict')->create(static function (TableBlueprint $table): void {
+			$table->column('id')->int()->primary()->add();
+			$table->column('score')->int()->add();
+			$table->engine('InnoDB');
+		});
+		$table = $db->table('snapshot_conflict');
+		$table->insert(['id' => 1, 'score' => 7])->execute();
+		$other = Database::connect($this->config)->table('snapshot_conflict');
+		try {
+			$db->transaction(static function () use ($db, $table, $other): void {
+				self::assertSame([['score' => 7]], $table->select('score')->fetchAll());
+				$other->update(['score' => 8])->where($other->field('id')->eq(1))->execute();
+				$db->executeUpdateByKey(PersistenceCommand::update('snapshot_conflict', ['score' => 9]), ['id' => 1]);
+			});
+			self::fail('Expected MariaDB to report a snapshot conflict.');
+		} catch (QueryExecutionException|TransactionException $e) {
+			$queryFailure = $e instanceof TransactionException ? $e->getPrevious() : $e;
+			self::assertInstanceOf(QueryExecutionException::class, $queryFailure);
+			$driverFailure = $queryFailure->getPrevious();
+			self::assertInstanceOf(PDOException::class, $driverFailure);
+			self::assertSame(1020, $driverFailure->errorInfo[1] ?? null);
+		}
+		self::assertSame([['score' => 8]], $table->select('score')->fetchAll());
+	}
+
+	private static function allowCurrentLockingReadsAfterSnapshot(Database $db): void
+	{
+		if (self::hasInnoDbSnapshotIsolation($db)) {
+			// These test cases require a locking read to advance past the established snapshot.
+			$db->sql('SET SESSION innodb_snapshot_isolation = OFF');
+		}
+	}
+
+	private static function hasInnoDbSnapshotIsolation(Database $db): bool
+	{
+		return $db->family() === DatabaseFamily::MariaDB
+			&& $db->fetchOne("SHOW SESSION VARIABLES WHERE Variable_name = 'innodb_snapshot_isolation'") !== null;
+	}
+
+	private static function sessionCounter(Database $db, string $name): int
+	{
+		$row = $db->fetchOne('SHOW SESSION STATUS WHERE Variable_name = ?', [$name]);
+		$value = $row['Value'] ?? null;
+		self::assertIsNumeric($value);
+
+		return (int) $value;
 	}
 
 	public function testInsertDefaultsAndNestedRollback(): void

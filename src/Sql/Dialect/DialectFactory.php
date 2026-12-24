@@ -13,20 +13,32 @@ final class DialectFactory
 {
 	public static function forConnection(ConnectionInterface $connection): DialectInterface
 	{
-		$insertReturning = $connection instanceof PdoConnection ? $connection->insertReturningOverride() : null;
-
-		if ($insertReturning === null && $connection instanceof PdoConnection) {
-			$version = $connection->serverVersion();
-			if ($connection->family() === DatabaseFamily::MariaDB) {
-				$insertReturning = $version !== null
-					&& preg_match('/^(?:5\.5\.5-)?([0-9]+\.[0-9]+\.[0-9]+)/', $version, $parts) === 1
-					&& version_compare($parts[1], '10.5.0', '>=');
-			} elseif ($connection->family() === DatabaseFamily::Sqlite && $version !== null) {
-				$insertReturning = version_compare($version, '3.35.0', '>=');
-			}
+		$family = $connection->family();
+		if (! $connection instanceof PdoConnection) {
+			return self::forFamily($family);
 		}
 
-		return self::forFamily($connection->family(), $insertReturning);
+		$insertReturning = $connection->insertReturningOverride();
+		$version = $connection->serverVersion();
+		if ($family === DatabaseFamily::MariaDB) {
+			if (preg_match('/\A(?:5\.5\.5-)?([0-9]+\.[0-9]+\.[0-9]+)(?=[-+~\s]|\z)/', $version ?? '', $parts) !== 1) {
+				return self::forFamily($family, $insertReturning ?? false);
+			}
+
+			$mariaDbVersion = $parts[1];
+			return new MySqlDialect(
+				$family,
+				$insertReturning ?? version_compare($mariaDbVersion, '10.5.0', '>='),
+				updateReturning: version_compare($mariaDbVersion, '13.0.1', '>='),
+				deleteReturning: version_compare($mariaDbVersion, '10.0.5', '>='),
+			);
+		}
+
+		if ($family === DatabaseFamily::Sqlite && $insertReturning === null && $version !== null) {
+			$insertReturning = version_compare($version, '3.35.0', '>=');
+		}
+
+		return self::forFamily($family, $insertReturning);
 	}
 
 	public static function forFamily(DatabaseFamily $family, ?bool $insertReturning = null): DialectInterface

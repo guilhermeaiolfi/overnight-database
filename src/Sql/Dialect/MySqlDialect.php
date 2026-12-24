@@ -14,6 +14,8 @@ final class MySqlDialect extends AbstractDialect
 	public function __construct(
 		private readonly DatabaseFamily $family = DatabaseFamily::MySQL,
 		private readonly ?bool $insertReturningOverride = null,
+		private readonly bool $updateReturning = false,
+		private readonly bool $deleteReturning = false,
 	) {
 	}
 
@@ -63,12 +65,13 @@ final class MySqlDialect extends AbstractDialect
 
 	public function supportsUpdateReturning(): bool
 	{
-		return false;
+		// This is syntax support. Unchanged matches can be absent from the result (MDEV-41113).
+		return $this->family === DatabaseFamily::MariaDB && $this->updateReturning;
 	}
 
 	public function supportsDeleteReturning(): bool
 	{
-		return false;
+		return $this->family === DatabaseFamily::MariaDB && $this->deleteReturning;
 	}
 
 	public function supportsOnConflictDoNothing(): bool

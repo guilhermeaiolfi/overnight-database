@@ -34,7 +34,7 @@ final class PdoConnection implements ConnectionInterface
 
 	private int $transactionDepth = 0;
 
-	/** A failed inner rollback must prevent enclosing callbacks from committing. */
+	/** An indeterminate inner transaction must prevent enclosing callbacks from committing. */
 	private ?TransactionException $rollbackOnly = null;
 
 	public function __construct(
@@ -174,11 +174,10 @@ final class PdoConnection implements ConnectionInterface
 
 	public function transaction(callable $callback): mixed
 	{
+		$this->throwIfRollbackOnly();
+
 		$savepoint = null;
 		if ($this->pdo->inTransaction()) {
-			if ($this->rollbackOnly !== null) {
-				throw $this->rollbackOnly;
-			}
 			$savepoint = 'on_sp_' . ($this->transactionDepth + 1);
 			$this->savepointSql('SAVEPOINT', 'SAVE TRANSACTION', $savepoint);
 		} elseif (! $this->pdo->beginTransaction()) {
@@ -187,48 +186,69 @@ final class PdoConnection implements ConnectionInterface
 
 		++$this->transactionDepth;
 		try {
-			$result = $callback();
-
-			if ($this->rollbackOnly !== null) {
-				throw $this->rollbackOnly;
-			}
-			if (! $this->pdo->inTransaction()) {
-				throw new TransactionException(
-					'Active database transaction ended unexpectedly before commit (for example via manual commit/rollBack or implicit DDL commit).',
-				);
-			}
-
-			if ($savepoint !== null) {
-				$this->savepointSql('RELEASE SAVEPOINT', null, $savepoint);
-			} elseif (! $this->pdo->commit()) {
-				throw new TransactionException('Database commit was not confirmed.');
-			}
-
-			return $result;
-		} catch (Throwable $cause) {
 			try {
+				$result = $callback();
+				$this->throwIfRollbackOnly();
 				if ($this->pdo->inTransaction()) {
 					if ($savepoint !== null) {
-						$this->savepointSql('ROLLBACK TO SAVEPOINT', 'ROLLBACK TRANSACTION', $savepoint);
-					} elseif (! $this->pdo->rollBack()) {
-						throw new TransactionException('Database rollback was not confirmed.');
+						$this->savepointSql('RELEASE SAVEPOINT', null, $savepoint);
+					} elseif (! $this->pdo->commit()) {
+						throw new TransactionException('Database commit was not confirmed.');
 					}
+
+					return $result;
 				}
-			} catch (Throwable $rollbackFailure) {
-				$this->rollbackOnly = new TransactionException(
-					'Transaction failed and rollback could not be confirmed.',
-					previous: $cause,
-					rollbackFailure: $rollbackFailure,
-				);
-				throw $this->rollbackOnly;
+			} catch (Throwable $cause) {
+				$this->rollbackAfterFailure($savepoint, $cause);
 			}
 
-			throw $cause;
+			throw $this->rollbackOnly = new TransactionException(
+				'Active database transaction ended unexpectedly before commit (for example via manual commit/rollBack or implicit DDL commit).',
+				indeterminate: true,
+			);
 		} finally {
 			if (--$this->transactionDepth === 0) {
 				$this->rollbackOnly = null;
 			}
 		}
+	}
+
+	private function throwIfRollbackOnly(): void
+	{
+		if ($this->rollbackOnly !== null) {
+			throw $this->rollbackOnly;
+		}
+	}
+
+	private function rollbackAfterFailure(?string $savepoint, Throwable $cause): never
+	{
+		try {
+			$active = $this->pdo->inTransaction();
+			if ($active) {
+				if ($savepoint !== null) {
+					$this->savepointSql('ROLLBACK TO SAVEPOINT', 'ROLLBACK TRANSACTION', $savepoint);
+				} elseif (! $this->pdo->rollBack()) {
+					throw new TransactionException('Database rollback was not confirmed.');
+				}
+			}
+		} catch (Throwable $rollbackFailure) {
+			throw $this->rollbackOnly = new TransactionException(
+				'Transaction failed and rollback could not be confirmed.',
+				previous: $cause,
+				rollbackFailure: $rollbackFailure,
+				indeterminate: true,
+			);
+		}
+
+		if (! $active && $cause !== $this->rollbackOnly) {
+			throw $this->rollbackOnly = new TransactionException(
+				'Transaction failed and there is no active database transaction to roll back.',
+				previous: $cause,
+				indeterminate: true,
+			);
+		}
+
+		throw $cause;
 	}
 
 	/**

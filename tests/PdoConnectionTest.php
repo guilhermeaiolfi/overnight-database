@@ -6,6 +6,7 @@ namespace Tests\ON\Database;
 
 use DateTimeImmutable;
 use ON\Database\DatabaseFamily;
+use ON\Database\Exception\TransactionException;
 use ON\Database\Pdo\PdoConnection;
 use PDO;
 use PDOException;
@@ -135,19 +136,36 @@ final class PdoConnectionTest extends TestCase
 	{
 		$pdo = new PDO('sqlite::memory:');
 		$connection = new PdoConnection($pdo);
+		$innerFailure = null;
 
 		try {
-			$connection->transaction(function () use ($connection, $pdo): void {
-				$connection->transaction(function () use ($pdo): void {
-					$pdo->commit();
-				});
+			$connection->transaction(function () use ($connection, $pdo, &$innerFailure): void {
+				try {
+					$connection->transaction(function () use ($pdo): void {
+						$pdo->commit();
+					});
+					self::fail('Expected an error from the ended savepoint.');
+				} catch (TransactionException $exception) {
+					$innerFailure = $exception;
+				}
+
+				try {
+					$connection->transaction(static fn () => self::fail('The enclosing boundary is still indeterminate.'));
+				} catch (TransactionException $exception) {
+					self::assertSame($innerFailure, $exception);
+				}
 			});
 			self::fail('Expected unexpected transaction end error.');
-		} catch (RuntimeException $exception) {
+		} catch (TransactionException $exception) {
+			self::assertSame($innerFailure, $exception);
 			self::assertStringContainsString('ended unexpectedly', $exception->getMessage());
+			self::assertTrue($exception->indeterminate);
+			self::assertNull($exception->getPrevious());
+			self::assertNull($exception->rollbackFailure);
 		}
 
 		self::assertFalse($connection->isInTransaction());
+		self::assertSame(42, $connection->transaction(static fn () => 42));
 	}
 
 	public function testDeferredForeignKeyCommitFailureRollsBackTransaction(): void

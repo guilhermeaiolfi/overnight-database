@@ -51,11 +51,13 @@ $db->transaction(static function () use ($db): void {
 });
 ```
 
-> **Integridade transacional:** `PdoConnection::transaction()` lança `TransactionException` se o callback encerrar a transação inesperadamente antes do commit (por exemplo via `rollBack()` manual no `PDO` ou DDL com commit implícito). Em MySQL/MariaDB, o `SchemaBuilder` recusa emitir DDL quando `isInTransaction() === true` (lançando `SchemaException` antes de enviar qualquer SQL).
+`transaction()` devolve o resultado do callback após confirmar o commit ou concluir o savepoint. Quem precisa abrir uma transação de nível externo deve exigir `isInTransaction() === false` antes da chamada. Se o PDO devolver `false` na abertura, o callback é ignorado e `TransactionException::$indeterminate` vale `false`.
 
-A abertura precisa ser confirmada antes de executar o callback. Se o PDO devolver `false` no commit, a operação lança `TransactionException`. A escrita pode já ter sido confirmada pelo servidor. Verifique o estado persistido antes de repetir a operação.
+Se o callback ou o commit lançar e a reversão for confirmada, `transaction()` relança a mesma exceção. Se o PDO devolver `false` no commit e a reversão for confirmada, a operação lança `TransactionException` com `indeterminate === false`.
 
-Se a recuperação falhar, `getPrevious()` preserva a causa inicial e `$exception->rollbackFailure` informa o erro da reversão. Uma reversão de savepoint sem confirmação impede o commit da transação externa gerenciada pela mesma conexão, mesmo que o callback externo capture a exceção. Se o chamador abriu a transação diretamente no PDO, cabe a ele encerrá-la com segurança.
+`TransactionException` tem `indeterminate === true` quando o resultado é incerto. Isso inclui a perda da confirmação do commit com a transação já encerrada, o encerramento inesperado da transação pelo callback e falhas ao tentar reverter ou consultar se a transação ainda está ativa durante a recuperação. `getPrevious()` guarda a causa inicial, quando houver, e `$exception->rollbackFailure` guarda o erro da reversão ou da consulta de estado, quando houver. Verifique o estado persistido antes de repetir a operação.
+
+Um resultado indeterminado em um savepoint impede o commit da transação externa gerenciada pela mesma conexão, mesmo que o callback externo capture a exceção. Se o chamador abriu a transação diretamente no PDO, cabe a ele encerrá-la com segurança. Em MySQL/MariaDB, o `SchemaBuilder` lança `SchemaException` antes de emitir DDL quando `isInTransaction() === true` para evitar commits implícitos.
 
 ### Consultas e mutações em tabela física
 

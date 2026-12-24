@@ -209,6 +209,22 @@ final class ConditionList implements IteratorAggregate, Countable
 		return $this->entries === [];
 	}
 
+	/**
+	 * Checks whether these AND-combined physical conditions satisfy the write guard.
+	 *
+	 * @param iterable<ConditionInterface> $conditions
+	 */
+	public static function hasEffectiveFilter(iterable $conditions): bool
+	{
+		foreach ($conditions as $condition) {
+			if (self::isEffectiveCondition($condition)) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
 	public function count(): int
 	{
 		return count($this->entries);
@@ -228,5 +244,39 @@ final class ConditionList implements IteratorAggregate, Countable
 	public function getIterator(): Traversable
 	{
 		return new ArrayIterator($this->entries);
+	}
+
+	private static function isEffectiveCondition(ConditionInterface $condition, bool $negated = false): bool
+	{
+		if ($condition instanceof InCondition) {
+			return $condition->values === [] ? ($condition->negated === $negated) : true;
+		}
+
+		if ($condition instanceof NotCondition) {
+			return self::isEffectiveCondition($condition->condition, ! $negated);
+		}
+
+		if ($condition instanceof LogicalCondition) {
+			$isAnd = ($condition->operator === LogicalOperator::AND) !== $negated;
+			if ($isAnd) {
+				foreach ($condition->conditions as $child) {
+					if (self::isEffectiveCondition($child, $negated)) {
+						return true;
+					}
+				}
+
+				return false;
+			}
+
+			foreach ($condition->conditions as $child) {
+				if (! self::isEffectiveCondition($child, $negated)) {
+					return false;
+				}
+			}
+
+			return true;
+		}
+
+		return true;
 	}
 }

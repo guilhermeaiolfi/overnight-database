@@ -7,12 +7,7 @@ namespace ON\Database\Sql;
 use ON\Database\DatabaseFamily;
 use ON\Database\Exception\UnsafeWriteException;
 use ON\Database\Exception\UnsupportedOperationException;
-use ON\Database\Query\Condition\ConditionInterface;
 use ON\Database\Query\Condition\ConditionList;
-use ON\Database\Query\Condition\InCondition;
-use ON\Database\Query\Condition\LogicalCondition;
-use ON\Database\Query\Condition\LogicalOperator;
-use ON\Database\Query\Condition\NotCondition;
 use ON\Database\Query\Expression\ValueExpressionInterface;
 use ON\Database\Query\Write\PersistenceCommand;
 use ON\Database\Query\Write\WriteOperation;
@@ -123,7 +118,7 @@ final readonly class SqlWriteCompiler
 
 	private function compileUpdate(PersistenceCommand $command): SqlFragment
 	{
-		if (! $command->all && ! $this->hasEffectiveFilter($command->conditions)) {
+		if (! $command->all && ! ConditionList::hasEffectiveFilter($command->conditions->getAll())) {
 			throw UnsafeWriteException::missingFilter('UPDATE', $command->table);
 		}
 
@@ -184,7 +179,7 @@ final readonly class SqlWriteCompiler
 
 	private function compileDelete(PersistenceCommand $command): SqlFragment
 	{
-		if (! $command->all && ! $this->hasEffectiveFilter($command->conditions)) {
+		if (! $command->all && ! ConditionList::hasEffectiveFilter($command->conditions->getAll())) {
 			throw UnsafeWriteException::missingFilter('DELETE', $command->table);
 		}
 
@@ -226,51 +221,6 @@ final readonly class SqlWriteCompiler
 		);
 
 		return SqlFragment::withParameters($sql, $params);
-	}
-
-	private function hasEffectiveFilter(ConditionList $list): bool
-	{
-		foreach ($list->getAll() as $condition) {
-			if ($this->isEffectiveCondition($condition)) {
-				return true;
-			}
-		}
-
-		return false;
-	}
-
-	private function isEffectiveCondition(ConditionInterface $condition, bool $negated = false): bool
-	{
-		if ($condition instanceof InCondition) {
-			return $condition->values === [] ? ($condition->negated === $negated) : true;
-		}
-
-		if ($condition instanceof NotCondition) {
-			return $this->isEffectiveCondition($condition->condition, ! $negated);
-		}
-
-		if ($condition instanceof LogicalCondition) {
-			$isAnd = ($condition->operator === LogicalOperator::AND) !== $negated;
-			if ($isAnd) {
-				foreach ($condition->conditions as $child) {
-					if ($this->isEffectiveCondition($child, $negated)) {
-						return true;
-					}
-				}
-
-				return false;
-			}
-
-			foreach ($condition->conditions as $child) {
-				if (! $this->isEffectiveCondition($child, $negated)) {
-					return false;
-				}
-			}
-
-			return true;
-		}
-
-		return true;
 	}
 
 	/**

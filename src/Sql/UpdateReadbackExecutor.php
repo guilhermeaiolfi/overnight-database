@@ -7,6 +7,7 @@ namespace ON\Database\Sql;
 use InvalidArgumentException;
 use ON\Database\Database;
 use ON\Database\DatabaseFamily;
+use ON\Database\Exception\ReadbackConditionException;
 use ON\Database\Exception\UnsafeWriteException;
 use ON\Database\Exception\UnsupportedOperationException;
 use ON\Database\Pdo\PdoConnection;
@@ -116,11 +117,24 @@ final readonly class UpdateReadbackExecutor
 		$visible = array_flip($columns);
 		$all = in_array('*', $columns, true);
 		$projection = $all ? ['*'] : array_values(array_unique([...$columns, ...$request->key]));
-		$batchSize = max(1, intdiv(self::READ_BATCH_PARAMETERS, count($request->key)));
+		$base = $this->database->table($request->update->table)->select(...$projection);
+		$conditions = $keys === [] ? null : $request->postconditions();
+		$budget = self::READ_BATCH_PARAMETERS;
+		if ($conditions !== null) {
+			foreach ($conditions as $item) {
+				$base->conditions()->addItem($item);
+			}
+			// Keep the usual batch size unless the guard competes for MySQL placeholders.
+			$parameters = count($base->toSql()->parameters());
+			$budget = $lock ? min($budget, self::MYSQL_PARAMETER_LIMIT - $parameters) : max(count($request->key), $budget - $parameters);
+			if ($budget < count($request->key)) {
+				throw new UnsupportedOperationException('No parameter space for guarded readback keys.');
+			}
+		}
+		$batchSize = max(1, intdiv($budget, count($request->key)));
 		$rows = [];
 		foreach (array_chunk($keys, $batchSize, true) as $expected) {
-			$query = $this->database->table($request->update->table)->select(...$projection)
-				->where($this->restrictTo($request->key, $expected));
+			$query = $base->copy()->where($this->restrictTo($request->key, $expected));
 			$stored = $lock ? $query->fetchAllForUpdate() : $query->fetchAll();
 			foreach ($stored as $row) {
 				$token = serialize($this->tuple($request->key, $row));
@@ -134,11 +148,27 @@ final readonly class UpdateReadbackExecutor
 				$rows[] = $all ? $row : array_intersect_key($row, $visible);
 			}
 			if ($expected !== []) {
+				if ($conditions !== null) {
+					$this->checkMissingKeys($request, $expected, $lock);
+				}
 				throw new UnsafeWriteException('UPDATE readback could not confirm every key.');
 			}
 		}
 
 		return new WriteResult($affected, rows: $rows, matchedRows: count($keys));
+	}
+
+	/** @param array<string, list<int|string>> $missing */
+	private function checkMissingKeys(UpdateReadback $request, array $missing, bool $lock): void
+	{
+		// Probe identities only on failure. Never expose the rejected projection.
+		$query = $this->database->table($request->update->table)->select(...$request->key)
+			->where($this->restrictTo($request->key, $missing));
+		$rows = $lock ? $query->fetchAllForUpdate() : $query->fetchAll();
+		$present = $this->uniqueTuples($request->key, $rows);
+		if (count($present) === count($missing) && array_diff_key($missing, $present) === []) {
+			throw new ReadbackConditionException('Stored rows failed the UPDATE readback conditions.');
+		}
 	}
 
 	/**

@@ -8,8 +8,10 @@ use InvalidArgumentException;
 use ON\Database\ConnectionInterface;
 use ON\Database\Database;
 use ON\Database\DatabaseFamily;
+use ON\Database\Exception\ReadbackConditionException;
 use ON\Database\Exception\UnsafeWriteException;
 use ON\Database\Exception\UnsupportedOperationException;
+use ON\Database\Query\Condition\ConditionList;
 use ON\Database\Query\Expr;
 use ON\Database\Query\Write\PersistenceCommand;
 use ON\Database\Sql\Dialect\MySqlDialect;
@@ -71,6 +73,52 @@ final class UpdateReadbackTest extends TestCase
 		self::assertContains(['id' => 0, 'score' => 5], $result->rows);
 	}
 
+	public function testReadbackChecksOnlyThePostconditionAndRollsBackTheEntireWrite(): void
+	{
+		$db = Database::sqliteMemory();
+		$db->sql('CREATE TABLE notes (id INTEGER PRIMARY KEY, score INTEGER, owner INTEGER)');
+		$db->sql('INSERT INTO notes VALUES (1, 0, 7), (2, 0, 7)');
+		$table = $db->table('notes');
+		$command = $table->update(['score' => 1])->where($table->score->eq(0))->returning('score')->toCommand();
+		$guard = new ConditionList();
+		$guard->add($table->owner->eq(7));
+		$request = $command->readBackBy('id')->requiring($guard);
+		$guard->clear();
+		$db->transaction(static function () use ($db, $request): void {
+			$db->sql('UPDATE notes SET owner=8 WHERE id=2');
+			try {
+				$db->execute($request);
+				self::fail('One invisible key must abort the write.');
+			} catch (ReadbackConditionException) {
+				self::assertSame([0, 0], array_column($db->fetchAll('SELECT score FROM notes'), 'score'));
+			}
+			$db->sql('UPDATE notes SET owner=7 WHERE id=2');
+			self::assertSame([['score' => 1], ['score' => 1]], $db->execute($request)->rows);
+		});
+	}
+
+	public function testReadbackEvaluatesTheGuardOnceAfterWritingAndSkipsEmptyMatches(): void
+	{
+		$db = Database::sqliteMemory();
+		$db->sql('CREATE TABLE notes (id INTEGER PRIMARY KEY, score INTEGER)');
+		$db->sql('WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<901)
+			INSERT INTO notes SELECT i, 0 FROM n');
+		$table = $db->table('notes');
+		$calls = 0;
+		$request = $table->update(['score' => 1])->where($table->score->eq(0))->returning('id')->toCommand()
+			->readBackBy('id')->requiring(static function () use ($db, $table, &$calls): ConditionList {
+				++$calls;
+				self::assertSame(['n' => 901], $db->fetchOne('SELECT COUNT(*) AS n FROM notes WHERE score=1'));
+				$guard = new ConditionList();
+				$guard->add($table->score->eq(1));
+
+				return $guard;
+			});
+		self::assertCount(901, $db->execute($request)->rows);
+		self::assertSame(0, $db->execute($request)->matchedRows);
+		self::assertSame(1, $calls);
+	}
+
 	public function testMissingKeyRollsBackOnlyTheInnerWrite(): void
 	{
 		$db = Database::sqliteMemory();
@@ -79,7 +127,9 @@ final class UpdateReadbackTest extends TestCase
 		$db->transaction(static function () use ($db): void {
 			$db->sql('INSERT INTO notes VALUES (1, 0), (2, 0)');
 			try {
-				$db->execute(PersistenceCommand::update('notes', ['score' => 1], all: true, returning: ['id'])->readBackBy('id'));
+				$guard = new ConditionList();
+				$guard->add(Expr::column('score')->eq(1));
+				$db->execute(PersistenceCommand::update('notes', ['score' => 1], all: true, returning: ['id'])->readBackBy('id')->requiring($guard));
 				self::fail('A missing identity must abort the UPDATE.');
 			} catch (UnsafeWriteException) {
 				self::assertTrue($db->connection()->isInTransaction());

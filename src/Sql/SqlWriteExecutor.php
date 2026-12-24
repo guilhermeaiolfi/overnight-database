@@ -39,13 +39,13 @@ final readonly class SqlWriteExecutor
 
 		if ($command->returning !== []) {
 			$rows = $this->connection->fetchAll($fragment->sql(), $fragment->parameters());
-			$generatedId = $command->operation === WriteOperation::INSERT
-				? $this->extractGeneratedId($rows)
+			$identity = $command->generatedIdColumn !== null
+				? ($rows[0][$command->generatedIdColumn] ?? null)
 				: null;
 
 			return new WriteResult(
 				affectedRows: count($rows),
-				generatedId: $generatedId,
+				generatedId: is_int($identity) || is_string($identity) ? $identity : null,
 				rows: $rows,
 			);
 		}
@@ -53,10 +53,10 @@ final readonly class SqlWriteExecutor
 		$affected = $this->connection->execute($fragment->sql(), $fragment->parameters());
 		$generatedId = null;
 
-		if ($command->operation === WriteOperation::INSERT && $affected > 0) {
+		if ($command->operation === WriteOperation::INSERT && $command->generatedIdColumn !== null && $affected > 0) {
 			$lastId = $this->connection->lastInsertId();
 			if ($lastId !== false && $lastId !== '' && $lastId !== '0') {
-				$generatedId = ctype_digit($lastId) ? (int) $lastId : $lastId;
+				$generatedId = ctype_digit($lastId) && (string) (int) $lastId === $lastId ? (int) $lastId : $lastId;
 			}
 		}
 
@@ -65,27 +65,5 @@ final readonly class SqlWriteExecutor
 			generatedId: $generatedId,
 			rows: [],
 		);
-	}
-
-	/**
-	 * @param list<array<string, mixed>> $rows
-	 */
-	private function extractGeneratedId(array $rows): int|string|null
-	{
-		if ($rows === []) {
-			return null;
-		}
-
-		$first = $rows[0];
-		if (isset($first['id']) && (is_int($first['id']) || is_string($first['id']))) {
-			return $first['id'];
-		}
-
-		$lastId = $this->connection->lastInsertId();
-		if ($lastId !== false && $lastId !== '' && $lastId !== '0') {
-			return ctype_digit($lastId) ? (int) $lastId : $lastId;
-		}
-
-		return null;
 	}
 }

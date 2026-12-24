@@ -181,6 +181,21 @@ $users->update(['active' => false])
 $users->delete()->all()->execute();
 ```
 
+Quando um INSERT usa `RETURNING`, `WriteResult::$generatedId` vem da coluna de identidade retornada, que por padrão é `id`. Se `returning()` omitir essa coluna, `generatedId` será `null` e o executor não consultará `lastInsertId()`. Para uma chave com outro nome físico, informe `generatedIdColumn` ao criar o comando.
+
+```php
+use ON\Database\Query\Write\PersistenceCommand;
+
+$result = $db->execute(PersistenceCommand::insert(
+    'notes',
+    ['title' => 'Rascunho'],
+    returning: ['note_key'],
+    generatedIdColumn: 'note_key',
+));
+```
+
+`insertDefaults()` aceita o mesmo argumento. Em um INSERT sem `RETURNING`, o executor consulta `lastInsertId()` após uma escrita bem-sucedida. Passe `generatedIdColumn: null` para dispensar a busca pela identidade, com ou sem `RETURNING`.
+
 ### Schema, DDL e inspeção após DDL
 
 Uma única forma de declarar tabelas, colunas, índices e chaves estrangeiras via `$db->schema()->table('...')`:

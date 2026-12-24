@@ -4,12 +4,14 @@ declare(strict_types=1);
 
 namespace Tests\ON\Database;
 
+use Closure;
 use ON\Database\ConnectionConfig;
 use ON\Database\Database;
 use ON\Database\DatabaseFamily;
 use ON\Database\Exception\QueryExecutionException;
 use ON\Database\Exception\SchemaException;
 use ON\Database\Exception\TransactionException;
+use ON\Database\Exception\UnsafeWriteException;
 use ON\Database\Exception\UnsupportedOperationException;
 use ON\Database\Query\Condition\ConditionList;
 use ON\Database\Query\Expr;
@@ -18,6 +20,7 @@ use ON\Database\Schema\Builder\TableBlueprint;
 use ON\Database\Schema\ForeignKeyAction;
 use PDO;
 use PDOException;
+use PDOStatement;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
 
@@ -151,6 +154,85 @@ final class MySqlIntegrationTest extends TestCase
 			self::assertSame($rollback, $e);
 		}
 		self::assertSame([['score' => 9]], $table->select('score')->fetchAll());
+	}
+
+	public function testUpdateReadbackLocksExactTuplesAndCountsUnchangedRows(): void
+	{
+		self::assertNotNull($this->db);
+		$db = $this->db;
+		$this->tablesToCleanup[] = 'pairs';
+		$name = $this->config->tablePrefix . 'pairs';
+		$db->sql("CREATE TABLE $name (a INT, b INT, score INT, tenant INT, PRIMARY KEY(a, b)) ENGINE=InnoDB");
+		$db->sql("INSERT INTO $name VALUES (1, 1, 9, 7), (2, 2, 0, 7), (1, 2, 0, 8), (2, 1, 0, 8)");
+		$db->sql("CREATE TRIGGER {$name}_normalize BEFORE UPDATE ON $name FOR EACH ROW
+			SET NEW.score = IF(NEW.score = 8, 9, NEW.score)");
+		$table = $db->table('pairs');
+		$command = $table->update(['score' => 8])->where($table->tenant->eq(7))
+			->returning('a', 'score')->toCommand()->readBackBy('a', 'b');
+
+		$selects = self::sessionCounter($db, 'Com_select');
+		$updates = self::sessionCounter($db, 'Com_update');
+		$result = $db->execute($command);
+		self::assertSame($selects + 2, self::sessionCounter($db, 'Com_select'));
+		self::assertSame($updates + 1, self::sessionCounter($db, 'Com_update'));
+		self::assertSame(2, $result->matchedRows);
+		self::assertSame(1, $result->affectedRows);
+		self::assertEqualsCanonicalizing([['a' => 1, 'score' => 9], ['a' => 2, 'score' => 9]], $result->rows);
+		self::assertSame(0, $db->execute($command)->affectedRows);
+		$found = Database::connect(new ConnectionConfig(
+			$this->config->dsn, $this->config->username, $this->config->password,
+			[PDO::MYSQL_ATTR_FOUND_ROWS => true], $this->config->tablePrefix,
+		));
+		$unchanged = $found->execute($command);
+		self::assertSame(2, $unchanged->affectedRows);
+		self::assertSame(2, $unchanged->matchedRows);
+		self::assertCount(2, $unchanged->rows);
+		self::assertSame([['score' => 0], ['score' => 0]], $table->select('score')->where($table->tenant->eq(8))->fetchAll());
+	}
+
+	public function testUpdateReadbackDoesNotAdmitANewMatchAfterTheLockingRead(): void
+	{
+		self::assertNotNull($this->db);
+		$other = $this->db;
+		$this->tablesToCleanup[] = 'candidates';
+		$name = $this->config->tablePrefix . 'candidates';
+		$other->sql("CREATE TABLE $name (id INT PRIMARY KEY, score INT) ENGINE=InnoDB");
+		$other->sql("INSERT INTO $name VALUES (1, 9), (2, 0)");
+		$other->sql('SET SESSION innodb_lock_wait_timeout = 2');
+
+		$pdo = new PDO($this->config->dsn, $this->config->username, $this->config->password);
+		$db = Database::fromPdo($pdo, $this->config->tablePrefix);
+		$db->sql('SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED');
+		$insert = static fn () => $other->sql("INSERT INTO $name VALUES (3, 0)");
+		$pdo->setAttribute(PDO::ATTR_STATEMENT_CLASS, [BeforeUpdateStatement::class, [$insert]]);
+
+		$table = $db->table('candidates');
+		$update = $table->update(['score' => 9])->where($table->id->gt(0))->returning('id')->toCommand();
+		$result = $db->execute($update->readBackBy('id'));
+		self::assertSame(2, $result->matchedRows);
+		self::assertSame(1, $result->affectedRows);
+		self::assertEqualsCanonicalizing([1, 2], array_column($result->rows, 'id'));
+		self::assertSame([9, 9, 0], array_column($other->fetchAll("SELECT score FROM $name ORDER BY id"), 'score'));
+	}
+
+	public function testUpdateReadbackRollsBackMovedKeyInsideCallerTransaction(): void
+	{
+		self::assertNotNull($this->db);
+		$db = $this->db;
+		$this->tablesToCleanup[] = 'moving';
+		$name = $this->config->tablePrefix . 'moving';
+		$db->sql("CREATE TABLE $name (id INT PRIMARY KEY, score INT) ENGINE=InnoDB");
+		$db->sql("INSERT INTO $name VALUES (1, 0), (2, 0)");
+		$db->sql("CREATE TRIGGER {$name}_move BEFORE UPDATE ON $name FOR EACH ROW SET NEW.id = OLD.id + 10");
+		$db->transaction(static function () use ($db, $name): void {
+			$db->sql("INSERT INTO $name VALUES (3, 0)");
+			try {
+				$db->execute(PersistenceCommand::update('moving', ['score' => 1], all: true, returning: ['id'])->readBackBy('id'));
+				self::fail('Expected a readback failure.');
+			} catch (UnsafeWriteException) {
+				self::assertSame([1, 2, 3], array_column($db->fetchAll("SELECT id FROM $name ORDER BY id"), 'id'));
+			}
+		});
 	}
 
 	public function testKeyedUpdateDistinguishesNoOpFromNoMatchAndBypassesOldSnapshot(): void
@@ -447,5 +529,23 @@ final class MySqlIntegrationTest extends TestCase
 			}
 		});
 		self::assertFalse($schema->table('blocked_in_tx')->exists());
+	}
+}
+
+/** Interleave a second connection only after the locking read has completed. */
+final class BeforeUpdateStatement extends PDOStatement
+{
+	protected function __construct(private readonly Closure $beforeUpdate)
+	{
+	}
+
+	/** @param array<array-key, mixed>|null $params */
+	public function execute(?array $params = null): bool
+	{
+		if (str_starts_with($this->queryString, 'UPDATE ')) {
+			($this->beforeUpdate)();
+		}
+
+		return parent::execute($params);
 	}
 }

@@ -40,7 +40,7 @@ Ainda está em avaliação permitir avisos para opções de posição física co
 
 O ORM mantém o comando lógico durante o planejamento. Os behaviors podem contribuir valores e solicitar campos de retorno. Depois de resolver dependências e mapear campos, o ORM constrói o `PersistenceCommand` e converte o `WriteResult` em seu próprio resultado. O protótipo ainda traduz condições entre as bibliotecas e usa o compilador de consultas do ON Data para alguns filtros coletivos.
 
-Mantemos um único `SqlWriteExecutor`. `ConnectionInterface` e `DialectInterface` permitem trocar a conexão e o dialeto. Vale reavaliar uma interface de execução quando um consumidor precisar substituir a execução do comando inteiro.
+O `PersistenceCommand` representa uma instrução. `readBackBy()` compõe um `UpdateReadback` a partir de um UPDATE com projeção e uma chave física estável. Ambos implementam `WriteCommand` e passam por `Database::execute()`. O comando simples segue direto ao `SqlWriteExecutor`. Apenas o comando composto constrói o executor de releitura e abre uma fronteira transacional. A biblioteca não consulta o esquema nem mantém estado de objetos do consumidor.
 
 ## Pendências de implementação
 
@@ -48,5 +48,4 @@ Mantemos um único `SqlWriteExecutor`. `ConnectionInterface` e `DialectInterface
 - DDL e inspeção no SQL Server, incluindo o tratamento de `OUTPUT` em tabelas com triggers.
 - Inspeção de índices e chaves estrangeiras no PostgreSQL.
 - Upsert, `INSERT ... SELECT` e `UPDATE ... JOIN`.
-- Leitura de resultados de escrita no MySQL quando falta `RETURNING` nativo e há identidade única comprovada.
 - Integração no `MigrationContext` do Overnight.

@@ -7,6 +7,7 @@ namespace ON\Database;
 use ON\Database\Pdo\PdoConnection;
 use ON\Database\Query\Condition\ConditionList;
 use ON\Database\Query\Write\PersistenceCommand;
+use ON\Database\Query\Write\WriteCommand;
 use ON\Database\Query\Write\WriteResult;
 use ON\Database\Schema\Builder\SchemaBuilder;
 use ON\Database\Sql\Dialect\DialectFactory;
@@ -83,9 +84,9 @@ final class Database
 		return $this->writeExecutor;
 	}
 
-	public function execute(PersistenceCommand $command): WriteResult
+	public function execute(WriteCommand $command): WriteResult
 	{
-		return $this->writeExecutor->execute($command);
+		return $command->executeOn($this);
 	}
 
 	/**

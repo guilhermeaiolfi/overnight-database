@@ -5,12 +5,13 @@ declare(strict_types=1);
 namespace ON\Database\Query\Write;
 
 use InvalidArgumentException;
+use ON\Database\Database;
 use ON\Database\Query\Condition\ConditionList;
 
 /**
  * Immutable concrete persistence command (INSERT, UPDATE, DELETE) executed by SqlWriteExecutor.
  */
-final readonly class PersistenceCommand
+final readonly class PersistenceCommand implements WriteCommand
 {
 	public ConditionList $conditions;
 
@@ -116,5 +117,17 @@ final readonly class PersistenceCommand
 			all: $all,
 			returning: $returning,
 		);
+	}
+
+	/** Request the final projection of an UPDATE by a stable, non-null unique key. */
+	public function readBackBy(string ...$columns): UpdateReadback
+	{
+		return new UpdateReadback($this, array_values($columns));
+	}
+
+	/** @internal */
+	public function executeOn(Database $database): WriteResult
+	{
+		return $database->writeExecutor()->execute($this);
 	}
 }

@@ -81,7 +81,7 @@ final readonly class SqlWriteExecutor
 		);
 
 		return $this->connection->transaction(function () use ($insert, $uniqueKeys, $native, $returning, $identityColumn, $idOnly, $sequence): WriteResult {
-			$write = $this->executeCommand($insert, $sequence);
+			$write = $this->execute($insert, $sequence);
 			if ($write->affectedRows === 0) {
 				return $write;
 			}
@@ -122,12 +122,7 @@ final readonly class SqlWriteExecutor
 		return $this->compiler->compile($command);
 	}
 
-	public function execute(PersistenceCommand $command): WriteResult
-	{
-		return $this->executeCommand($command);
-	}
-
-	private function executeCommand(PersistenceCommand $command, ?string $sequence = null): WriteResult
+	public function execute(PersistenceCommand $command, ?string $sequence = null): WriteResult
 	{
 		$fragment = $this->compiler->compile($command);
 

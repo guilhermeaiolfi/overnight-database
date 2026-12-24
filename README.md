@@ -238,7 +238,7 @@ Quando o driver recupera a chave gerada por uma sequência nomeada, informe `seq
 
 Em uma transação ativa, `Database::executeUpdateByKey($command, $key, $postConditions)` acrescenta a chave aos filtros do `PersistenceCommand::update()` e executa a escrita. Passe um mapa não vazio de colunas físicas para valores escalares já convertidos e compatíveis com os tipos das colunas. A chave deve ser única na tabela e manter a identidade durante a operação. Atribuições diretas a colunas da chave são recusadas. Um resultado com mais de uma linha lança `UnsafeWriteException`. Deixe a exceção encerrar a transação para reverter eventuais alterações quando o mecanismo oferecer rollback.
 
-`WriteResult::$matchedRows` indica se o UPDATE encontrou a linha (0 ou 1). `affectedRows` é a contagem nativa do driver. O MySQL e o MariaDB podem devolver `matchedRows = 1` e `affectedRows = 0` quando o valor fica igual. Os resultados de `execute()` têm `matchedRows = null`.
+`WriteResult::$matchedRows` indica se o UPDATE encontrou a linha (0 ou 1). `affectedRows` é a contagem nativa do driver. O MySQL e o MariaDB podem devolver `matchedRows = 1` e `affectedRows = 0` quando o valor fica igual. Ao executar diretamente um `PersistenceCommand`, `matchedRows` é `null`.
 
 `returning` aceita os nomes físicos das colunas ou `'*'`. Havendo correspondência e projeção, a releitura usa a chave e as `postConditions`, avaliadas após o UPDATE e seus gatilhos imediatos. Os filtros anteriores são usados na escrita. Se a chave sumir ou as pós-condições falharem, `matchedRows` permanece 1 e `rows` fica vazio. Uma projeção vazia dispensa a releitura e exige pós-condições vazias ou omitidas.
 
@@ -246,6 +246,29 @@ Em uma transação ativa, `Database::executeUpdateByKey($command, $key, $postCon
 - No MySQL e no MariaDB, o fluxo padrão usa uma pré-leitura `FOR UPDATE`, um UPDATE com os filtros originais e a chave, e uma releitura `FOR UPDATE` quando solicitada. A pré-leitura exige filtros repetíveis sobre a linha alvo. SQL bruto nos filtros, subconsultas e expressões que consultem dados externos ou variem entre statements são recusados. A repetibilidade também depende da definição das colunas usadas. A releitura com bloqueio obtém a versão atual da linha alvo conforme o isolamento do banco. Subconsultas em pós-condições seguem o isolamento de suas próprias leituras. Versões do MariaDB com `innodb_snapshot_isolation` ativo podem devolver conflito ao tentar bloquear uma versão alterada desde o snapshot. O erro do banco é propagado. [MySQL: releitura sob REPEATABLE READ](https://dev.mysql.com/doc/refman/8.0/en/innodb-consistent-read.html) · [MySQL: bloqueio e subconsultas](https://dev.mysql.com/doc/refman/8.0/en/innodb-locking-reads.html)
 - Para conexões MySQL e MariaDB não persistentes criadas com `Database::connect()` e `ConnectionConfig::options` contendo `PDO::MYSQL_ATTR_FOUND_ROWS => true`, o driver informa as correspondências do UPDATE. Nesse caso a biblioteca usa somente o UPDATE e a releitura opcional. Os filtros do UPDATE são avaliados uma vez e podem usar subconsultas. O modo padrão se aplica a PDOs externos e conexões persistentes, para os quais a opção efetiva pode depender de como a conexão foi aberta.
 - No MyISAM, operações concorrentes podem alterar, remover ou substituir a linha entre os statements. O UPDATE continua condicionado à chave e aos filtros, mas a contagem obtida da pré-leitura e a linha relida podem refletir momentos distintos. O rollback também deixa a alteração aplicada. [MySQL: bloqueios de tabela](https://dev.mysql.com/doc/refman/8.0/en/lock-tables.html)
+
+### UPDATE coletivo com releitura por chave
+
+Quando precisar dos valores armazenados após os gatilhos imediatos, indique a projeção em `returning` e a chave física estável em `readBackBy()`.
+
+```php
+$notes = $db->table('notes');
+$update = $notes->update(['state' => 'published'])
+    ->where($notes->state->eq('draft'))
+    ->returning('id', 'state', 'db_stamp')
+    ->toCommand();
+
+$result = $db->execute($update->readBackBy('id'));
+```
+
+Também funciona com `PersistenceCommand::update(..., returning: ['state'])`. Para uma chave composta, use por exemplo `$update->readBackBy('tenant_id', 'number')`. A releitura retorna apenas a projeção pedida ou a linha completa com `'*'`. A ordem das linhas é livre. Inclua as chaves na projeção para correlacionar os resultados.
+
+O comando original continua disponível. `$db->execute($update)` e o `execute()` do builder usam uma única instrução e exigem suporte nativo para qualquer `returning` solicitado. Apenas `readBackBy()` pede uma operação composta, executada em transação própria ou em savepoint. Ela não tem uma representação em uma única string SQL.
+
+- Use uma tabela transacional e uma chave única, não nula, com componentes retornados como inteiros ou strings. Quem declara a chave garante a unicidade e a identidade estável durante a operação, inclusive nos gatilhos. Não há inspeção do esquema. Atribuir a uma coluna da chave é proibido. Chaves ausentes, duplicadas ou inesperadas na releitura causam reversão.
+- PostgreSQL, SQLite e SQL Server obtêm as chaves pelo `RETURNING` ou `OUTPUT` do UPDATE. Linhas suprimidas pelo banco e ausentes do retorno não entram no resultado. Aplicam-se as restrições de `OUTPUT` do SQL Server em tabelas com gatilhos.
+- MySQL e MariaDB exigem InnoDB ou garantias equivalentes, filtros repetíveis sobre a própria linha e valores de atribuição parametrizados. A seleção com `FOR UPDATE` define o conjunto. O UPDATE conserva os filtros e limita a escrita às chaves bloqueadas, inclusive sob READ COMMITTED. A releitura com bloqueio usa as chaves, pois o UPDATE pode ter alterado o filtro. A operação recusa o lote antes de escrever se a instrução excederia 65.535 parâmetros.
+- A escrita é um único UPDATE. A releitura pode usar vários SELECTs. No MySQL e no MariaDB, uma seleção inicial vazia dispensa a escrita. `matchedRows` conta as identidades confirmadas, incluindo correspondências sem mudança. `affectedRows` preserva a contagem do driver, inclusive com `FOUND_ROWS`. O resultado descreve o estado logo após esse comando, antes de eventuais escritas posteriores na mesma transação.
 
 ### DELETE por chave com retorno
 

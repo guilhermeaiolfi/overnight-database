@@ -108,6 +108,22 @@ Notas importantes sobre leitura:
 - `limit(0)` é preservado em `exists()` (`false`) e `fetchOne()` (`null`).
 - Aliases de tabela (`$db->table('users', 'u')`) são suportados apenas em `SELECT` (incluindo `JOIN`s). Tentar chamar `insert()`, `update()` ou `delete()` em um handle com alias lança `UnsupportedOperationException`.
 
+### Leitura com bloqueio
+
+Dentro de uma transação, `fetchAllForUpdate()` lê e bloqueia as linhas até o fim da transação. Faça a escrita dependente dessa leitura na mesma conexão, antes de sair do callback.
+
+```php
+$db->transaction(static function () use ($users): void {
+    $filter = $users->id->eq(10);
+    $rows = $users->select('credits')->where($filter)->fetchAllForUpdate();
+    if ($rows !== [] && $rows[0]['credits'] > 0) {
+        $users->update(['credits' => $rows[0]['credits'] - 1])->where($filter)->execute();
+    }
+});
+```
+
+O bloqueio vale só para essa execução do SELECT. Use uma tabela física e suas colunas, sem JOIN, DISTINCT, agrupamento ou HAVING. O compilador aceita PostgreSQL, MySQL e MariaDB. Em MySQL e MariaDB, cada leitura com resultado também executa `SHOW CREATE TABLE` para confirmar que a tabela usa InnoDB. Se não puder confirmar o mecanismo ou a transação ativa, a biblioteca lança `UnsupportedOperationException`. Não presuma que uma consulta vazia impeça inserções concorrentes.
+
 ### Subconsultas, tabelas derivadas e janelas
 
 Para buscar os dois primeiros resultados por participante, atribua posições na consulta interna e filtre na consulta externa. O segundo critério de ordenação resolve empates.

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace ON\Database\Sql;
 
 use ON\Database\DatabaseFamily;
+use ON\Database\Exception\UnsupportedOperationException;
 use ON\Database\Query\Expression\AliasedExpr;
 use ON\Database\Query\Expression\ColumnExpr;
 use ON\Database\Query\Expression\ValueExpressionInterface;
@@ -128,6 +129,28 @@ final readonly class SqlSelectCompiler
 		);
 
 		return SqlFragment::withParameters($sql, $inner->parameters());
+	}
+
+	public function compileForUpdate(SelectBuilder $query): SqlFragment
+	{
+		if (! in_array($this->dialect->family(), [DatabaseFamily::MySQL, DatabaseFamily::MariaDB, DatabaseFamily::PostgreSQL], true)) {
+			throw new UnsupportedOperationException('This dialect does not support SELECT FOR UPDATE.');
+		}
+		if ($query->getDerivedSource() !== null || $query->getJoins() !== [] || $query->isDistinct()
+			|| $query->getGroupBy() !== [] || ! $query->havingConditions()->isEmpty()
+		) {
+			throw new UnsupportedOperationException('SELECT FOR UPDATE requires a base table query without joins or aggregation.');
+		}
+		foreach ($query->getColumns() as $column) {
+			$expression = $column instanceof AliasedExpr ? $column->expression : $column;
+			if (! is_string($expression) && ! $expression instanceof ColumnExpr) {
+				throw new UnsupportedOperationException('SELECT FOR UPDATE requires a projection of base table columns.');
+			}
+		}
+
+		$querySql = $this->compile($query);
+
+		return SqlFragment::withParameters($querySql->sql() . ' FOR UPDATE', $querySql->parameters());
 	}
 
 	public function compileExists(SelectBuilder $query): SqlFragment

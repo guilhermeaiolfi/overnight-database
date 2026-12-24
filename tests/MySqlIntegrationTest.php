@@ -344,6 +344,38 @@ final class MySqlIntegrationTest extends TestCase
 		self::assertSame([['score' => 7], ['score' => 7]], $db->table('notes')->select('score')->fetchAll());
 	}
 
+	public function testIndividualInsertAndGuardedDeleteFallback(): void
+	{
+		self::assertNotNull($this->db);
+		$db = $this->db;
+		if ($db->dialect()->supportsInsertReturning() || $db->dialect()->supportsDeleteReturning()) {
+			self::markTestSkipped('Requires a server without native INSERT and DELETE RETURNING.');
+		}
+		$this->tablesToCleanup[] = 'individual_notes';
+		$table = $db->table('individual_notes');
+		$quotedTable = $db->dialect()->quoteIdentifier($table->qualifiedName());
+		$trigger = $db->dialect()->quoteIdentifier($table->qualifiedName() . '_stamp');
+		$db->sql("CREATE TABLE {$quotedTable} (note_key BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, title VARCHAR(30), stamp INT DEFAULT 0) ENGINE=InnoDB");
+		$db->sql("CREATE TRIGGER {$trigger} BEFORE INSERT ON {$quotedTable} FOR EACH ROW SET NEW.stamp = 17");
+		$insert = PersistenceCommand::insert('individual_notes', ['title' => 'draft'], ['note_key', 'stamp'], generatedIdColumn: 'note_key');
+		$result = $db->executeInsert($insert, [['note_key']], autoIncrement: true);
+		self::assertSame(1, $result->generatedId);
+		self::assertSame([['note_key' => 1, 'stamp' => 17]], $result->rows);
+
+		$guard = new ConditionList();
+		$guard->add($table->field('title')->eq('published'));
+		$delete = PersistenceCommand::delete('individual_notes', $guard, returning: ['title']);
+		$missing = $db->executeDeleteByKey($delete, ['note_key' => 1]);
+		self::assertSame(0, $missing->affectedRows);
+		self::assertSame([], $missing->rows);
+
+		$delete = PersistenceCommand::delete('individual_notes', returning: ['title', 'stamp']);
+		$deleted = $db->executeDeleteByKey($delete, ['note_key' => 1]);
+		self::assertSame(1, $deleted->matchedRows);
+		self::assertSame([['title' => 'draft', 'stamp' => 17]], $deleted->rows);
+		self::assertSame([], $table->select()->fetchAll());
+	}
+
 	public function testMySqlMigrationOptionsRenamesPositioningAndTransactionGuard(): void
 	{
 		assert($this->db !== null);

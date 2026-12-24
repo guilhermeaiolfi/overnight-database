@@ -89,6 +89,17 @@ final class Database
 	}
 
 	/**
+	 * Inserts one row and returns the requested physical columns.
+	 *
+	 * @param list<list<string>> $uniqueKeys Declared, stable physical keys, primary key first.
+	 * @param bool $autoIncrement Whether lastInsertId() identifies a missing primary key.
+	 */
+	public function executeInsert(PersistenceCommand $command, array $uniqueKeys, bool $autoIncrement = false): WriteResult
+	{
+		return $this->writeExecutor->executeInsert($command, $uniqueKeys, $autoIncrement);
+	}
+
+	/**
 	 * Updates a row by its unique, stable physical key in the current transaction.
 	 * Returning columns are read after the UPDATE using the key and optional postconditions.
 	 * Non-empty postconditions require a returning projection.
@@ -101,6 +112,16 @@ final class Database
 		?ConditionList $postConditions = null,
 	): WriteResult {
 		return $this->writeExecutor->executeUpdateByKey($command, $key, $postConditions);
+	}
+
+	/**
+	 * Deletes one row by its unique physical key and returns the requested previous values.
+	 *
+	 * @param array<string, bool|float|int|string> $key Physical columns and converted values.
+	 */
+	public function executeDeleteByKey(PersistenceCommand $command, array $key): WriteResult
+	{
+		return $this->writeExecutor->executeDeleteByKey($command, $key);
 	}
 
 	/**

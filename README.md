@@ -177,7 +177,7 @@ A opção `subquery` recebe cada builder aninhado, inclusive a fonte derivada. A
 
 Para criar uma linha inteiramente preenchida pelo banco, use `$db->execute(\ON\Database\Query\Write\PersistenceCommand::insertDefaults('notes'))`. O argumento opcional `returning` aceita colunas em dialetos com suporte a retorno. O método `insert()` continua recusando um mapa vazio.
 
-Todas as mutações (`insert`, `update`, `delete`) passam por um único executor concreto (`SqlWriteExecutor::execute(PersistenceCommand): WriteResult`):
+Todas as mutações (`insert`, `update`, `delete`) passam pelo `SqlWriteExecutor` e devolvem `WriteResult`.
 
 ```php
 // INSERT
@@ -212,6 +212,26 @@ $result = $db->execute(PersistenceCommand::insert(
 
 `insertDefaults()` aceita o mesmo argumento. Em um INSERT sem `RETURNING`, o executor consulta `lastInsertId()` após uma escrita bem-sucedida. Passe `generatedIdColumn: null` para dispensar a busca pela identidade, com ou sem `RETURNING`.
 
+### INSERT individual e retorno do estado final
+
+Use `Database::executeInsert($command, $uniqueKeys, $autoIncrement)` com `PersistenceCommand::insert()` ou `insertDefaults()`. Informe as chaves únicas declaradas como listas de nomes físicos, com a chave primária primeiro. Os valores de chave fornecidos devem ser escalares já convertidos para os tipos de armazenamento. A chave escolhida para a releitura deve identificar a linha durante toda a operação, inclusive após os gatilhos.
+
+```php
+$insert = PersistenceCommand::insert(
+    'notes',
+    ['slug' => 'rascunho'],
+    returning: ['note_key', 'db_stamp'],
+    generatedIdColumn: 'note_key',
+);
+$created = $db->executeInsert($insert, [['note_key'], ['slug']], autoIncrement: true);
+```
+
+Inclua em `returning` todas as colunas físicas necessárias, inclusive a chave primária a recuperar. `'*'` devolve a linha completa. Passe `generatedIdColumn: null` se a chave foi informada ou se ela é composta. Use `autoIncrement: true` somente quando `lastInsertId()` identifica a chave primária simples gerada por esse INSERT no driver em uso.
+
+- Uma projeção vazia executa somente o INSERT e devolve a contagem de linhas. Quando a projeção pede apenas a identidade gerada, o retorno nativo ou `lastInsertId()` pode dispensar o SELECT. Uma chave textual gerada por padrão ou gatilho pode ser obtida pelo retorno nativo ou pela releitura com outra chave única conhecida.
+- Havendo outros campos na projeção, a releitura por chave obtém os valores após os gatilhos imediatos, inclusive no SQLite com `RETURNING`. MySQL e MariaDB usam uma releitura `FOR UPDATE`. O SQL Server pode usar a chave fornecida ou `lastInsertId()` para evitar `OUTPUT` quando o banco restringe seu uso com gatilhos.
+- Um conflito ignorado pelo dialeto devolve zero linhas afetadas, `rows` vazio e `generatedId = null`. Se faltar uma chave confiável para o fallback, a operação é recusada assim que isso puder ser verificado. Se a releitura encontrar zero ou várias linhas, a escrita é revertida em tabelas transacionais. Operações com retorno usam transação própria ou savepoint em uma transação ativa.
+
 ### UPDATE por chave e releitura do estado final
 
 Em uma transação ativa, `Database::executeUpdateByKey($command, $key, $postConditions)` acrescenta a chave aos filtros do `PersistenceCommand::update()` e executa a escrita. Passe um mapa não vazio de colunas físicas para valores escalares já convertidos e compatíveis com os tipos das colunas. A chave deve ser única na tabela e manter a identidade durante a operação. Atribuições diretas a colunas da chave são recusadas. Um resultado com mais de uma linha lança `UnsafeWriteException`. Deixe a exceção encerrar a transação para reverter eventuais alterações quando o mecanismo oferecer rollback.
@@ -224,6 +244,17 @@ Em uma transação ativa, `Database::executeUpdateByKey($command, $key, $postCon
 - No MySQL e no MariaDB, o fluxo padrão usa uma pré-leitura `FOR UPDATE`, um UPDATE com os filtros originais e a chave, e uma releitura `FOR UPDATE` quando solicitada. A pré-leitura exige filtros repetíveis sobre a linha alvo. SQL bruto nos filtros, subconsultas e expressões que consultem dados externos ou variem entre statements são recusados. A repetibilidade também depende da definição das colunas usadas. A releitura com bloqueio obtém a versão atual da linha alvo conforme o isolamento do banco. Subconsultas em pós-condições seguem o isolamento de suas próprias leituras. Versões do MariaDB com `innodb_snapshot_isolation` ativo podem devolver conflito ao tentar bloquear uma versão alterada desde o snapshot. O erro do banco é propagado. [MySQL: releitura sob REPEATABLE READ](https://dev.mysql.com/doc/refman/8.0/en/innodb-consistent-read.html) · [MySQL: bloqueio e subconsultas](https://dev.mysql.com/doc/refman/8.0/en/innodb-locking-reads.html)
 - Para conexões MySQL e MariaDB não persistentes criadas com `Database::connect()` e `ConnectionConfig::options` contendo `PDO::MYSQL_ATTR_FOUND_ROWS => true`, o driver informa as correspondências do UPDATE. Nesse caso a biblioteca usa somente o UPDATE e a releitura opcional. Os filtros do UPDATE são avaliados uma vez e podem usar subconsultas. O modo padrão se aplica a PDOs externos e conexões persistentes, para os quais a opção efetiva pode depender de como a conexão foi aberta.
 - No MyISAM, operações concorrentes podem alterar, remover ou substituir a linha entre os statements. O UPDATE continua condicionado à chave e aos filtros, mas a contagem obtida da pré-leitura e a linha relida podem refletir momentos distintos. O rollback também deixa a alteração aplicada. [MySQL: bloqueios de tabela](https://dev.mysql.com/doc/refman/8.0/en/lock-tables.html)
+
+### DELETE por chave com retorno
+
+Use `Database::executeDeleteByKey($command, $key)` com `PersistenceCommand::delete()` e uma projeção `returning` explícita de nomes físicos ou `'*'`. Passe um mapa de colunas físicas de uma chave única para valores escalares já convertidos. A chave é acrescentada aos filtros do comando. `affectedRows` e `matchedRows` indicam se a linha foi removida. Quando a remoção é confirmada, `rows` contém os valores anteriores. Quando nenhuma linha é removida, `rows` fica vazio.
+
+```php
+$delete = PersistenceCommand::delete('notes', returning: ['slug', 'db_stamp']);
+$removed = $db->executeDeleteByKey($delete, ['note_key' => 42]);
+```
+
+O executor usa `RETURNING` ou `OUTPUT` quando disponível. O fallback faz uma pré-leitura com `FOR UPDATE` e aplica a mesma chave e os mesmos filtros no DELETE. Essa pré-leitura exige os filtros repetíveis descritos para o UPDATE por chave. A operação usa uma transação própria ou um savepoint em uma transação ativa. Se a chave corresponder a várias linhas, o executor lança `UnsafeWriteException`. Use um mecanismo transacional, como InnoDB, para manter o bloqueio e permitir a reversão da escrita.
 
 ### Schema, DDL e inspeção após DDL
 

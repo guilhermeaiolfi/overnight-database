@@ -19,11 +19,13 @@ use ON\Database\Query\Expression\LiteralExpr;
 use ON\Database\Query\Expression\TupleExpr;
 use ON\Database\Query\Expression\ValueExpressionInterface;
 
-/** @internal Validates filters evaluated by both a MySQL locking read and its guarded UPDATE. */
+/** @internal Validates filters shared by a locking read and its guarded write. */
 final readonly class RepeatableUpdateFilter
 {
-	public function __construct(private string $tableQualifier)
-	{
+	public function __construct(
+		private string $tableQualifier,
+		private string $operation = 'UPDATE',
+	) {
 	}
 
 	public function validate(ConditionInterface $condition): void
@@ -45,7 +47,7 @@ final readonly class RepeatableUpdateFilter
 			$condition instanceof ComparisonCondition => [$condition->left, $condition->right],
 			$condition instanceof NullCondition => [$condition->expression],
 			$condition instanceof InCondition && is_array($condition->values) => [$condition->expression, ...$condition->values],
-			default => throw self::unsupported(),
+			default => throw $this->unsupported(),
 		};
 		foreach ($expressions as $expression) {
 			$this->validateExpression($expression);
@@ -58,7 +60,7 @@ final readonly class RepeatableUpdateFilter
 			if ($expression->qualifier === null || $expression->qualifier === $this->tableQualifier) {
 				return;
 			}
-			throw self::unsupported();
+			throw $this->unsupported();
 		}
 		if ($expression instanceof LiteralExpr) {
 			$value = $expression->value;
@@ -73,15 +75,19 @@ final readonly class RepeatableUpdateFilter
 			$expression instanceof FunctionExpr && in_array($expression->function, [
 				'DATE', 'YEAR', 'MONTH', 'DAY', 'HOUR', 'UPPER', 'LOWER', 'COALESCE', 'ADD', 'CONCAT',
 			], true) => $expression->arguments,
-			default => throw self::unsupported(),
+			default => throw $this->unsupported(),
 		};
 		foreach ($children as $child) {
 			$this->validateExpression($child);
 		}
 	}
 
-	private static function unsupported(): UnsupportedOperationException
+	private function unsupported(): UnsupportedOperationException
 	{
-		return new UnsupportedOperationException('MySQL and MariaDB UPDATE by key require repeatable filters on the target row.');
+		$message = $this->operation === 'UPDATE'
+			? 'MySQL and MariaDB UPDATE by key require repeatable filters on the target row.'
+			: "{$this->operation} by key requires repeatable filters on the target row.";
+
+		return new UnsupportedOperationException($message);
 	}
 }

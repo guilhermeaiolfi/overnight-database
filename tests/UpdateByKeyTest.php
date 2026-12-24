@@ -8,6 +8,7 @@ use InvalidArgumentException;
 use ON\Database\ConnectionInterface;
 use ON\Database\Database;
 use ON\Database\DatabaseFamily;
+use ON\Database\Exception\QueryExecutionException;
 use ON\Database\Exception\UnsafeWriteException;
 use ON\Database\Exception\UnsupportedOperationException;
 use ON\Database\Query\Condition\ConditionList;
@@ -20,6 +21,20 @@ use PHPUnit\Framework\TestCase;
 
 final class UpdateByKeyTest extends TestCase
 {
+	public function testSqliteUnknownKeyCannotMatchAsAStringLiteral(): void
+	{
+		$db = Database::sqliteMemory('app_');
+		$db->sql('CREATE TABLE app_notes (id INTEGER PRIMARY KEY, title TEXT)');
+		$db->sql("INSERT INTO app_notes VALUES (1, 'Draft')");
+		$update = PersistenceCommand::update('main.notes', ['title' => 'Changed']);
+		try {
+			$db->transaction(static fn () => $db->executeUpdateByKey($update, ['absent' => 'absent']));
+			self::fail('An unknown key column must not match a row.');
+		} catch (QueryExecutionException) {
+			self::assertSame(['title' => 'Draft'], $db->fetchOne('SELECT title FROM app_notes'));
+		}
+	}
+
 	public function testSqliteReadsFinalStateAndKeepsKeyAndTaggedGuardOnUpdate(): void
 	{
 		$db = Database::sqliteMemory('app_');
@@ -117,7 +132,7 @@ final class UpdateByKeyTest extends TestCase
 		if ($mysql) {
 			$expected[] = ["SELECT $idSql FROM $tableSql WHERE ($valueSql = ?) AND $idSql = ? LIMIT ? FOR UPDATE", ['open', 2, 2]];
 		}
-		$id = substr($idSql, strrpos($idSql, '.') + 1);
+		$id = $family === DatabaseFamily::Sqlite ? $idSql : substr($idSql, strrpos($idSql, '.') + 1);
 		$value = substr($valueSql, strrpos($valueSql, '.') + 1);
 		$expected[] = ["UPDATE $tableSql SET $value = ? WHERE ($value = ?) AND $id = ?", ['done', 'open', 2]];
 		$limit = $family === DatabaseFamily::SqlServer ? '' : ' LIMIT ?';
@@ -145,7 +160,7 @@ final class UpdateByKeyTest extends TestCase
 		$connection->method('family')->willReturn(DatabaseFamily::Sqlite);
 		$connection->method('isInTransaction')->willReturn(true);
 		$connection->expects(self::never())->method('fetchAll');
-		$connection->expects(self::once())->method('execute')->with('UPDATE "notes" SET "state" = ? WHERE "id" = ?', ['done', 2])->willReturn(1);
+		$connection->expects(self::once())->method('execute')->with('UPDATE "notes" SET "state" = ? WHERE "notes"."id" = ?', ['done', 2])->willReturn(1);
 		$result = (new Database($connection))->executeUpdateByKey(PersistenceCommand::update('notes', ['state' => 'done'], all: true), ['id' => 2]);
 		self::assertSame(1, $result->matchedRows);
 		self::assertSame([], $result->rows);

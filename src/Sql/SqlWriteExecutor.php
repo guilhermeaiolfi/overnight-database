@@ -62,7 +62,7 @@ final readonly class SqlWriteExecutor
 			throw new InvalidArgumentException('Match columns require non-null finite scalar values.');
 		}
 		$family = $this->dialect->family();
-		if (! $family->is(DatabaseFamily::Sqlite, DatabaseFamily::PostgreSQL, DatabaseFamily::MySQL, DatabaseFamily::MariaDB)) {
+		if ($family !== DatabaseFamily::Sqlite && ! $this->dialect->supportsSelectForUpdate()) {
 			throw new UnsupportedOperationException('Insert matching requires transactional conflict detection and locking reads.');
 		}
 		// A failed strict insert must roll back to its savepoint before a locking read.
@@ -91,7 +91,7 @@ final readonly class SqlWriteExecutor
 		if ($error->table !== null && ! $this->sameColumn($error->table, $table)) {
 			throw $error;
 		}
-		$lock = $this->dialect->family() !== DatabaseFamily::Sqlite;
+		$lock = $this->dialect->supportsSelectForUpdate();
 		// Only an exact SQLite diagnostic proves existence without a read.
 		// Another unique index may have failed first, so otherwise check the requested tuple.
 		if (! $lock && $command->returning === [] && $error->table !== null
@@ -192,7 +192,7 @@ final readonly class SqlWriteExecutor
 			if ($this->dialect->family() !== DatabaseFamily::SqlServer) {
 				$select->limit(2);
 			}
-			$rows = $this->dialect->family()->is(DatabaseFamily::MySQL, DatabaseFamily::MariaDB) ? $select->fetchAllForUpdate() : $select->fetchAll();
+			$rows = $this->dialect->getWriteReadback()->fetch($select);
 			if (count($rows) !== 1) {
 				throw new UnsafeWriteException('INSERT RETURNING could not re-read exactly one row by its unique key.');
 			}
@@ -325,7 +325,7 @@ final readonly class SqlWriteExecutor
 			if ($family !== DatabaseFamily::SqlServer) {
 				$after->limit(2);
 			}
-			$rows = $mysql ? $after->fetchAllForUpdate() : $after->fetchAll();
+			$rows = $this->dialect->getWriteReadback()->fetch($after);
 			$this->requireAtMostOneRow(count($rows), 'An UPDATE by key');
 		}
 
@@ -339,10 +339,9 @@ final readonly class SqlWriteExecutor
 			throw new InvalidArgumentException('A DELETE by key requires a DELETE command, a non-empty key and a returning projection.');
 		}
 
-		$family = $this->dialect->family();
 		$native = $this->dialect->supportsDeleteReturning();
 		if (! $native) {
-			if (! $family->is(DatabaseFamily::MySQL, DatabaseFamily::MariaDB, DatabaseFamily::PostgreSQL)) {
+			if (! $this->dialect->supportsSelectForUpdate()) {
 				throw new UnsupportedOperationException('DELETE by key requires DELETE RETURNING or SELECT FOR UPDATE.');
 			}
 			$this->validateRepeatableFilters($command);

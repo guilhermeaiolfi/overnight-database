@@ -4,11 +4,22 @@ declare(strict_types=1);
 
 namespace ON\Database\Sql\Dialect;
 
+use ON\Database\Query\Write\WriteReadback;
 use ON\Database\Schema\StorageType;
 use ON\Database\Sql\SqlFragment;
 
 abstract class AbstractDialect implements DialectInterface
 {
+	public function getWriteReadback(): WriteReadback
+	{
+		return WriteReadback::Standard;
+	}
+
+	public function supportsSelectForUpdate(): bool
+	{
+		return false;
+	}
+
 	public function quoteQualified(string ...$identifiers): string
 	{
 		return implode('.', array_map($this->quoteIdentifier(...), $identifiers));

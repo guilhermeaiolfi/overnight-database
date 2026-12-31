@@ -16,6 +16,11 @@ final class PostgresDialect extends AbstractDialect
 		return DatabaseFamily::PostgreSQL;
 	}
 
+	public function supportsSelectForUpdate(): bool
+	{
+		return true;
+	}
+
 	public function quoteIdentifier(string $identifier): string
 	{
 		return '"' . str_replace('"', '""', $identifier) . '"';

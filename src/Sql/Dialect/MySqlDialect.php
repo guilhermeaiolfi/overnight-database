@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace ON\Database\Sql\Dialect;
 
 use ON\Database\DatabaseFamily;
+use ON\Database\Query\Write\WriteReadback;
 use ON\Database\Schema\StorageType;
 use ON\Database\Schema\StorageTypeKind;
 use ON\Database\Sql\SqlFragment;
@@ -22,6 +23,16 @@ final class MySqlDialect extends AbstractDialect
 	public function family(): DatabaseFamily
 	{
 		return $this->family;
+	}
+
+	public function getWriteReadback(): WriteReadback
+	{
+		return WriteReadback::Locked;
+	}
+
+	public function supportsSelectForUpdate(): bool
+	{
+		return true;
 	}
 
 	public function quoteIdentifier(string $identifier): string

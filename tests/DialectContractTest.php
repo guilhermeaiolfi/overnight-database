@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Tests\ON\Database;
 
+use ON\Database\ConnectionInterface;
 use ON\Database\Database;
 use ON\Database\DatabaseFamily;
 use ON\Database\Exception\UnsupportedOperationException;
@@ -21,6 +22,7 @@ use ON\Database\Sql\SqlExpressionCompiler;
 use ON\Database\Sql\SqlWriteCompiler;
 use PDO;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 
 /** Physical contracts from overnight-data tests/Database/Sql/DialectTest.php, 251502cc (MIT). */
@@ -46,6 +48,23 @@ final class DialectContractTest extends TestCase
 		self::assertSame(DatabaseFamily::MariaDB, $connection->family());
 		self::assertSame($expected, DialectFactory::forConnection($connection)->supportsInsertReturning());
 		self::assertSame(!$expected, Database::fromPdo($pdo, insertReturning: !$expected)->dialect()->supportsInsertReturning());
+	}
+
+	#[TestWith([DatabaseFamily::PostgreSQL, false])]
+	#[TestWith([DatabaseFamily::Sqlite, false])]
+	#[TestWith([DatabaseFamily::MySQL, true])]
+	#[TestWith([DatabaseFamily::MariaDB, true])]
+	public function testVerificationReadsUseTheWriteSnapshot(DatabaseFamily $family, bool $lock): void
+	{
+		$connection = $this->createMock(ConnectionInterface::class);
+		$connection->method('family')->willReturn($family);
+		$connection->method('isInTransaction')->willReturn(true);
+		$connection->expects(self::once())->method('fetchAll')->with(
+			self::callback(static fn (string $sql): bool => str_ends_with($sql, ' FOR UPDATE') === $lock),
+		)->willReturn([['id' => 7]]);
+		$db = new Database($connection);
+		$readback = $db->dialect()->getWriteReadback();
+		self::assertSame([['id' => 7]], $readback->fetch($db->table('items')->select('id')));
 	}
 
 	public function testExplicitDisableReturningOnSqlite(): void

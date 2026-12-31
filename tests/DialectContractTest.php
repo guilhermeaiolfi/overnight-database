@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Tests\ON\Database;
 
+use ON\Database\ConnectionInterface;
 use ON\Database\Database;
 use ON\Database\DatabaseFamily;
 use ON\Database\Exception\UnsupportedOperationException;
@@ -11,6 +12,8 @@ use ON\Database\Pdo\PdoConnection;
 use ON\Database\Query\Expr;
 use ON\Database\Query\Expression\FunctionExpr;
 use ON\Database\Query\Write\PersistenceCommand;
+use ON\Database\Query\Write\WriteReadback;
+use ON\Database\Sql\Dialect\Capability;
 use ON\Database\Sql\Dialect\DialectFactory;
 use ON\Database\Sql\Dialect\DialectInterface;
 use ON\Database\Sql\Dialect\MySqlDialect;
@@ -21,6 +24,7 @@ use ON\Database\Sql\SqlExpressionCompiler;
 use ON\Database\Sql\SqlWriteCompiler;
 use PDO;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 
 /** Physical contracts from overnight-data tests/Database/Sql/DialectTest.php, 251502cc (MIT). */
@@ -44,8 +48,35 @@ final class DialectContractTest extends TestCase
 		]);
 		$connection = new PdoConnection($pdo);
 		self::assertSame(DatabaseFamily::MariaDB, $connection->family());
-		self::assertSame($expected, DialectFactory::forConnection($connection)->supportsInsertReturning());
-		self::assertSame(!$expected, Database::fromPdo($pdo, insertReturning: !$expected)->dialect()->supportsInsertReturning());
+		self::assertSame($expected, DialectFactory::forConnection($connection)->supports(Capability::InsertReturning));
+		self::assertSame(!$expected, Database::fromPdo($pdo, insertReturning: !$expected)->dialect()->supports(Capability::InsertReturning));
+	}
+
+	#[TestWith([DatabaseFamily::PostgreSQL, false])]
+	#[TestWith([DatabaseFamily::Sqlite, false])]
+	#[TestWith([DatabaseFamily::MySQL, true])]
+	#[TestWith([DatabaseFamily::MariaDB, true])]
+	public function testVerificationReadsUseTheWriteSnapshot(DatabaseFamily $family, bool $lock): void
+	{
+		$connection = $this->createMock(ConnectionInterface::class);
+		$connection->method('family')->willReturn($family);
+		$connection->method('isInTransaction')->willReturn(true);
+		$connection->expects(self::once())->method('fetchAll')->with(
+			self::callback(static fn (string $sql): bool => str_ends_with($sql, ' FOR UPDATE') === $lock),
+		)->willReturn([['id' => 7]]);
+		$db = new Database($connection);
+		$readback = $db->dialect()->getWriteReadback();
+		self::assertSame([['id' => 7]], $readback->fetch($db->table('items')->select('id')));
+	}
+
+	public function testLockingSupportIsIndependentOfWriteVerification(): void
+	{
+		$postgres = new PostgresDialect();
+		$mysql = new MySqlDialect();
+		self::assertTrue($postgres->supports(Capability::SelectForUpdate));
+		self::assertTrue($mysql->supports(Capability::SelectForUpdate));
+		self::assertSame(WriteReadback::Standard, $postgres->getWriteReadback());
+		self::assertSame(WriteReadback::Locked, $mysql->getWriteReadback());
 	}
 
 	public function testExplicitDisableReturningOnSqlite(): void
@@ -135,7 +166,7 @@ final class DialectContractTest extends TestCase
 		$t = $db->table('app.users');
 		self::assertSame($alias, $dialect->quoteIdentifier('a."b`c]'));
 		self::assertSame('SELECT * FROM ' . $table, $t->select()->toSql()->sql());
-		$returning = $dialect->supportsInsertReturning() ? ['id'] : [];
+		$returning = $dialect->supports(Capability::InsertReturning) ? ['id'] : [];
 		$writes = new SqlWriteCompiler($dialect, 'on_');
 		self::assertSame($emptyInsert, $writes->compile(PersistenceCommand::insertDefaults('app.users', $returning))->sql());
 		self::assertSame($insert, $writes->compile(PersistenceCommand::insert('app.users', ['name' => 'Ada'], $returning))->sql());

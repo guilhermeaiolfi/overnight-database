@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace ON\Database\Schema\Builder;
 
+use Closure;
 use ON\Database\ConnectionInterface;
 use ON\Database\Schema\Ddl\DdlCompilerFactory;
 use ON\Database\Schema\Ddl\DdlCompilerInterface;
@@ -28,6 +29,7 @@ final class SchemaBuilder
 		?DialectInterface $dialect = null,
 		?DdlCompilerInterface $compiler = null,
 		?SchemaIntrospectorInterface $introspector = null,
+		private readonly ?Closure $onChange = null,
 	) {
 		$this->dialect = $dialect ?? DialectFactory::forConnection($connection);
 		$this->compiler = $compiler;
@@ -41,6 +43,7 @@ final class SchemaBuilder
 			$this->compiler(),
 			$this->introspector(),
 			$name,
+			$this->onChange,
 		);
 	}
 

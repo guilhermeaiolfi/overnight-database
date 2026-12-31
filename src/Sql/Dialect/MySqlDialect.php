@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace ON\Database\Sql\Dialect;
 
 use ON\Database\DatabaseFamily;
+use ON\Database\Query\Write\WriteReadback;
 use ON\Database\Schema\StorageType;
 use ON\Database\Schema\StorageTypeKind;
 use ON\Database\Sql\SqlFragment;
@@ -22,6 +23,11 @@ final class MySqlDialect extends AbstractDialect
 	public function family(): DatabaseFamily
 	{
 		return $this->family;
+	}
+
+	public function getWriteReadback(): WriteReadback
+	{
+		return WriteReadback::Locked;
 	}
 
 	public function quoteIdentifier(string $identifier): string
@@ -54,29 +60,16 @@ final class MySqlDialect extends AbstractDialect
 		return SqlFragment::withParameters(implode(' ', $parts), $params);
 	}
 
-	public function supportsInsertReturning(): bool
+	public function supports(Capability $capability): bool
 	{
-		if ($this->insertReturningOverride !== null) {
-			return $this->insertReturningOverride;
-		}
-
-		return $this->family === DatabaseFamily::MariaDB;
-	}
-
-	public function supportsUpdateReturning(): bool
-	{
-		// This is syntax support. Unchanged matches can be absent from the result (MDEV-41113).
-		return $this->family === DatabaseFamily::MariaDB && $this->updateReturning;
-	}
-
-	public function supportsDeleteReturning(): bool
-	{
-		return $this->family === DatabaseFamily::MariaDB && $this->deleteReturning;
-	}
-
-	public function supportsOnConflictDoNothing(): bool
-	{
-		return false;
+		return match ($capability) {
+			Capability::SelectForUpdate => true,
+			Capability::InsertReturning => $this->insertReturningOverride ?? ($this->family === DatabaseFamily::MariaDB),
+			// MariaDB can omit unchanged matches even with UPDATE RETURNING (MDEV-41113).
+			Capability::UpdateReturning => $this->family === DatabaseFamily::MariaDB && $this->updateReturning,
+			Capability::DeleteReturning => $this->family === DatabaseFamily::MariaDB && $this->deleteReturning,
+			Capability::OnConflictDoNothing => false,
+		};
 	}
 
 	public function compileStorageType(StorageType $type): string

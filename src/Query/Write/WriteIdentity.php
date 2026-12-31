@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace ON\Database\Query\Write;
 
 use InvalidArgumentException;
+use ON\Database\Sql\Dialect\DialectInterface;
 
 /** Stable non-null unique key on a transactional table. */
 final readonly class WriteIdentity
@@ -26,5 +27,24 @@ final readonly class WriteIdentity
 			}
 		}
 		$this->columns = $columns;
+	}
+
+	/**
+	 * @param array<string, mixed> $values
+	 * @return non-empty-array<string, scalar>|null
+	 */
+	public function getValues(array $values, DialectInterface $dialect): ?array
+	{
+		$key = [];
+		foreach ($this->columns as $column) {
+			$name = $dialect->findColumn($values, $column);
+			$value = $name === null ? null : $values[$name];
+			if (! is_scalar($value) || (is_float($value) && ! is_finite($value))) {
+				return null;
+			}
+			$key[$column] = $value;
+		}
+
+		return $key;
 	}
 }

@@ -13,7 +13,7 @@ use PHPUnit\Framework\TestCase;
 
 final class GeneratedIdentityTest extends TestCase
 {
-	public function testReturningUsesTheDeclaredPhysicalIdentity(): void
+	public function testReturningUsesTheDiscoveredPhysicalIdentity(): void
 	{
 		$connection = $this->createMock(ConnectionInterface::class);
 		$connection->method('family')->willReturn(DatabaseFamily::PostgreSQL);
@@ -38,7 +38,6 @@ final class GeneratedIdentityTest extends TestCase
 		$result = (new Database($connection))->execute(PersistenceCommand::insertDefaults(
 			'notes',
 			returning: ['id', 'note_key'],
-			generatedIdColumn: 'note_key',
 		));
 
 		self::assertSame(1, $result->affectedRows);
@@ -62,7 +61,7 @@ final class GeneratedIdentityTest extends TestCase
 		self::assertSame(['stamp' => 'inserted'], $result->firstRow());
 	}
 
-	public function testInsertCanDeclineIdentityLookupWithoutReturning(): void
+	public function testInsertSkipsIdentityLookupWithoutReturning(): void
 	{
 		$connection = $this->createMock(ConnectionInterface::class);
 		$connection->method('family')->willReturn(DatabaseFamily::MySQL);
@@ -75,7 +74,6 @@ final class GeneratedIdentityTest extends TestCase
 		$result = (new Database($connection))->execute(PersistenceCommand::insert(
 			'notes',
 			['note_key' => 42],
-			generatedIdColumn: null,
 		));
 
 		self::assertSame(1, $result->affectedRows);
@@ -87,10 +85,19 @@ final class GeneratedIdentityTest extends TestCase
 	{
 		$connection = $this->createMock(ConnectionInterface::class);
 		$connection->method('family')->willReturn(DatabaseFamily::MySQL);
+		$connection->method('isInTransaction')->willReturn(true);
+		$connection->method('transaction')->willReturnCallback(static fn (callable $write) => $write());
 		$connection->method('execute')->willReturn(1);
+		$connection->expects(self::exactly(2))->method('fetchAll')->willReturnCallback(static function (string $sql, array $params) use ($identity): array {
+			if (str_contains($sql, 'information_schema')) {
+				return [['key_name' => 'id', 'extra' => 'auto_increment', 'engine' => 'InnoDB']];
+			}
+			self::assertSame($identity, $params[0]);
+			return [['id' => $params[0]]];
+		});
 		$connection->expects(self::once())->method('lastInsertId')->willReturn($identity);
 
-		$result = (new Database($connection))->execute(PersistenceCommand::insertDefaults('notes'));
+		$result = (new Database($connection))->execute(PersistenceCommand::insertDefaults('notes', ['id']));
 
 		self::assertSame($identity, $result->generatedId);
 	}

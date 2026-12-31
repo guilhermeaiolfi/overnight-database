@@ -4,8 +4,10 @@ declare(strict_types=1);
 
 namespace ON\Database\Schema\Builder;
 
+use Closure;
 use InvalidArgumentException;
 use ON\Database\ConnectionInterface;
+use ON\Database\DatabaseFamily;
 use ON\Database\Exception\SchemaException;
 use ON\Database\Schema\Ddl\DdlCompilerInterface;
 use ON\Database\Schema\Ddl\DdlPlan;
@@ -30,6 +32,7 @@ final readonly class SchemaTable
 		private DdlCompilerInterface $compiler,
 		private SchemaIntrospectorInterface $introspector,
 		private string $name,
+		private ?Closure $onChange = null,
 	) {
 		if (trim($name) === '') {
 			throw new InvalidArgumentException('Table name cannot be empty.');
@@ -172,12 +175,13 @@ final readonly class SchemaTable
 			return $plan;
 		}
 
-		if ($this->connection->family()->isMySqlFamily() && $this->connection->isInTransaction() === true) {
+		if ($this->connection->family()->is(DatabaseFamily::MySQL, DatabaseFamily::MariaDB) && $this->connection->isInTransaction() === true) {
 			throw new SchemaException(
 				'Cannot execute DDL inside an active MySQL/MariaDB transaction because DDL causes an implicit commit.',
 			);
 		}
 
+		$this->onChange?->__invoke();
 		foreach ($plan->statements as $statement) {
 			$this->connection->execute($statement->sql);
 		}

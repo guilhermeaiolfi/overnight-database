@@ -7,10 +7,12 @@ namespace Tests\ON\Database;
 use DateTimeImmutable;
 use ON\Database\DatabaseFamily;
 use ON\Database\Exception\TransactionException;
+use ON\Database\Exception\UniqueConstraintViolation;
 use ON\Database\Pdo\PdoConnection;
 use PDO;
 use PDOException;
 use PHPUnit\Framework\Attributes\RequiresPhpExtension;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
 
@@ -18,6 +20,34 @@ use RuntimeException;
 /** Adapted from guilhermeaiolfi/overnight-data, 251502cc (MIT). */
 final class PdoConnectionTest extends TestCase
 {
+	/** @param list<int|string> $diagnostic */
+	#[TestWith(['pgsql', '16.1', ['23505', 7, 'duplicate key'], DatabaseFamily::PostgreSQL, null])]
+	#[TestWith(['mysql', '8.0.30', ['23000', 1062, "Duplicate entry 'a' for key 'users.email'"], DatabaseFamily::MySQL, 'users'])]
+	#[TestWith(['mysql', '10.6.1-MariaDB', ['23000', 1062, "Duplicate entry 'a' for key 'users.email'"], DatabaseFamily::MariaDB, null])]
+	public function testDuplicateDiagnosticsPreserveTheNativeFailure(string $driver, string $version, array $diagnostic, DatabaseFamily $family, ?string $table): void
+	{
+		$pdo = $this->createStub(PDO::class);
+		$pdo->method('getAttribute')->willReturnMap([
+			[PDO::ATTR_DRIVER_NAME, $driver],
+			[PDO::ATTR_SERVER_VERSION, $version],
+		]);
+		$error = new PDOException('duplicate');
+		$error->errorInfo = $diagnostic;
+		$pdo->method('prepare')->willThrowException($error);
+		$connection = new PdoConnection($pdo);
+		self::assertSame($family, $connection->family());
+		$sql = 'INSERT INTO users (email) VALUES (?)';
+		try {
+			$connection->execute($sql, ['a']);
+			self::fail('Expected a duplicate key failure.');
+		} catch (UniqueConstraintViolation $failure) {
+			self::assertSame($error, $failure->getPrevious());
+			self::assertSame($sql, $failure->sql);
+			self::assertSame(['a'], $failure->parameters);
+			self::assertSame($table, $failure->table);
+		}
+	}
+
 	public function testBindsParametersWithTheirStorageTypes(): void
 	{
 		$pdo = new PDO('sqlite::memory:', options: [PDO::ATTR_ERRMODE => PDO::ERRMODE_SILENT]);

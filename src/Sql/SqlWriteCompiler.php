@@ -12,6 +12,7 @@ use ON\Database\Query\Expression\ValueExpressionInterface;
 use ON\Database\Query\Write\PersistenceCommand;
 use ON\Database\Query\Write\WriteOperation;
 use ON\Database\Schema\SchemaNaming;
+use ON\Database\Sql\Dialect\Capability;
 use ON\Database\Sql\Dialect\DialectInterface;
 
 /**
@@ -62,7 +63,7 @@ final readonly class SqlWriteCompiler
 		$returningClause = '';
 
 		if ($command->returning !== []) {
-			if (! $this->dialect->supportsInsertReturning()) {
+			if (! $this->dialect->supports(Capability::InsertReturning)) {
 				throw new UnsupportedOperationException(sprintf(
 					'INSERT RETURNING is not supported on dialect "%s".',
 					$this->dialect->family()->value,
@@ -88,7 +89,7 @@ final readonly class SqlWriteCompiler
 
 		$conflictClause = '';
 		if ($command->conflictColumns !== null) {
-			if (! $this->dialect->supportsOnConflictDoNothing()) {
+			if (! $this->dialect->supports(Capability::OnConflictDoNothing)) {
 				throw new UnsupportedOperationException(sprintf(
 					'ignoreConflictOn() is not supported on dialect "%s".',
 					$this->dialect->family()->value,
@@ -144,7 +145,7 @@ final readonly class SqlWriteCompiler
 		$returningClause = '';
 
 		if ($command->returning !== []) {
-			if (! $this->dialect->supportsUpdateReturning()) {
+			if (! $this->dialect->supports(Capability::UpdateReturning)) {
 				throw new UnsupportedOperationException(sprintf(
 					'UPDATE RETURNING is not supported on dialect "%s".',
 					$this->dialect->family()->value,
@@ -190,7 +191,7 @@ final readonly class SqlWriteCompiler
 		$returningClause = '';
 
 		if ($command->returning !== []) {
-			if (! $this->dialect->supportsDeleteReturning()) {
+			if (! $this->dialect->supports(Capability::DeleteReturning)) {
 				throw new UnsupportedOperationException(sprintf(
 					'DELETE RETURNING is not supported on dialect "%s".',
 					$this->dialect->family()->value,

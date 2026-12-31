@@ -11,7 +11,6 @@ use DateTimeZone;
 use ON\Database\ConnectionConfig;
 use ON\Database\ConnectionInterface;
 use ON\Database\DatabaseFamily;
-use ON\Database\Exception\QueryExecutionException;
 use ON\Database\Exception\TransactionException;
 use PDO;
 use PDOException;
@@ -25,12 +24,7 @@ use Throwable;
  */
 final class PdoConnection implements ConnectionInterface
 {
-	private readonly DatabaseFamily $family;
-
-	private readonly ?string $serverVersion;
-
-	/** @var array<int, mixed> */
-	private readonly array $statementOptions;
+	private readonly Driver $driver;
 
 	private int $transactionDepth = 0;
 	private bool $updateReportsMatchedRows = false;
@@ -45,23 +39,7 @@ final class PdoConnection implements ConnectionInterface
 	) {
 		$pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
 		$pdo->setAttribute(PDO::ATTR_CASE, PDO::CASE_NATURAL);
-		$driver = (string) $pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
-
-		if (in_array($driver, ['mysql', 'pgsql'], true)) {
-			$pdo->setAttribute(PDO::ATTR_EMULATE_PREPARES, false);
-		}
-		$this->statementOptions = $driver === 'sqlsrv' ? [PDO::ATTR_EMULATE_PREPARES => false] : [];
-
-		try {
-			$version = $pdo->getAttribute(PDO::ATTR_SERVER_VERSION);
-		} catch (PDOException) {
-			$version = null;
-		}
-
-		$this->serverVersion = is_string($version) ? $version : null;
-		$this->family = $driver === 'mysql' && stripos($this->serverVersion ?? '', 'MariaDB') !== false
-			? DatabaseFamily::MariaDB
-			: DatabaseFamily::fromDriverType($driver);
+		$this->driver = Driver::forConnection($pdo);
 	}
 
 	public static function connect(ConnectionConfig $config): self
@@ -71,10 +49,7 @@ final class PdoConnection implements ConnectionInterface
 			$config->tablePrefix,
 			$config->insertReturning,
 		);
-		// Persistent PDO handles can reuse a connection opened with different client flags.
-		$connection->updateReportsMatchedRows = $connection->family->isMySqlFamily()
-			&& ($config->options[PDO::MYSQL_ATTR_FOUND_ROWS] ?? false) === true
-			&& $connection->pdo->getAttribute(PDO::ATTR_PERSISTENT) === false;
+		$connection->updateReportsMatchedRows = $connection->driver->reportsMatchedRows($connection->pdo, $config);
 
 		return $connection;
 	}
@@ -91,7 +66,7 @@ final class PdoConnection implements ConnectionInterface
 
 	public function family(): DatabaseFamily
 	{
-		return $this->family;
+		return $this->driver->family;
 	}
 
 	public function tablePrefix(): string
@@ -112,7 +87,7 @@ final class PdoConnection implements ConnectionInterface
 
 	public function serverVersion(): ?string
 	{
-		return $this->serverVersion;
+		return $this->driver->serverVersion;
 	}
 
 	public function insertReturningOverride(): ?bool
@@ -192,7 +167,7 @@ final class PdoConnection implements ConnectionInterface
 		$savepoint = null;
 		if ($this->pdo->inTransaction()) {
 			$savepoint = 'on_sp_' . ($this->transactionDepth + 1);
-			$this->savepointSql('SAVEPOINT', 'SAVE TRANSACTION', $savepoint);
+			$this->savepointSql($this->driver::SAVEPOINT, $savepoint);
 		} elseif (! $this->pdo->beginTransaction()) {
 			throw new TransactionException('Could not start a database transaction.');
 		}
@@ -204,7 +179,7 @@ final class PdoConnection implements ConnectionInterface
 				$this->throwIfRollbackOnly();
 				if ($this->pdo->inTransaction()) {
 					if ($savepoint !== null) {
-						$this->savepointSql('RELEASE SAVEPOINT', null, $savepoint);
+						$this->savepointSql($this->driver::RELEASE_SAVEPOINT, $savepoint);
 					} elseif (! $this->pdo->commit()) {
 						throw new TransactionException('Database commit was not confirmed.');
 					}
@@ -239,7 +214,7 @@ final class PdoConnection implements ConnectionInterface
 			$active = $this->pdo->inTransaction();
 			if ($active) {
 				if ($savepoint !== null) {
-					$this->savepointSql('ROLLBACK TO SAVEPOINT', 'ROLLBACK TRANSACTION', $savepoint);
+					$this->savepointSql($this->driver::ROLLBACK_TO_SAVEPOINT, $savepoint);
 				} elseif (! $this->pdo->rollBack()) {
 					throw new TransactionException('Database rollback was not confirmed.');
 				}
@@ -270,7 +245,7 @@ final class PdoConnection implements ConnectionInterface
 	private function prepareAndExecute(string $sql, array $params): PDOStatement
 	{
 		try {
-			$statement = $this->pdo->prepare($sql, $this->statementOptions);
+			$statement = $this->pdo->prepare($sql, $this->driver::STATEMENT_OPTIONS);
 
 			foreach ($params as $index => $value) {
 				$position = $index + 1;
@@ -279,11 +254,7 @@ final class PdoConnection implements ConnectionInterface
 				if ($normalized === null) {
 					$statement->bindValue($position, null, PDO::PARAM_NULL);
 				} elseif (is_bool($normalized)) {
-					if ($this->family === DatabaseFamily::Sqlite) {
-						$statement->bindValue($position, $normalized ? 1 : 0, PDO::PARAM_INT);
-					} else {
-						$statement->bindValue($position, $normalized, PDO::PARAM_BOOL);
-					}
+					$this->driver->bindBoolean($statement, $position, $normalized);
 				} elseif (is_resource($normalized)) {
 					$statement->bindValue($position, $normalized, PDO::PARAM_LOB);
 				} elseif (is_int($normalized)) {
@@ -297,12 +268,7 @@ final class PdoConnection implements ConnectionInterface
 
 			return $statement;
 		} catch (PDOException $e) {
-			throw new QueryExecutionException(
-				sprintf('SQL execution failed: %s [SQL: %s]', $e->getMessage(), $sql),
-				$sql,
-				$params,
-				$e,
-			);
+			throw $this->driver->queryException($e, $sql, $params);
 		}
 	}
 
@@ -321,9 +287,8 @@ final class PdoConnection implements ConnectionInterface
 		return $value;
 	}
 
-	private function savepointSql(string $operation, ?string $sqlServerOperation, string $name): void
+	private function savepointSql(?string $sql, string $name): void
 	{
-		$sql = $this->family === DatabaseFamily::SqlServer ? $sqlServerOperation : $operation;
 		if ($sql !== null && $this->pdo->exec($sql . ' ' . $name) === false) {
 			throw new TransactionException($sql . ' failed.');
 		}

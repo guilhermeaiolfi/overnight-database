@@ -97,7 +97,7 @@ final class UpdateByKeyTest extends TestCase
 	#[DataProvider('statementPlans')]
 	public function testStatementPlan(DatabaseFamily $family, string $tableSql, string $idSql, string $valueSql): void
 	{
-		$mysql = $family->isMySqlFamily();
+		$mysql = $family->is(DatabaseFamily::MySQL, DatabaseFamily::MariaDB);
 		$connection = $this->createMock(ConnectionInterface::class);
 		$connection->method('family')->willReturn($family);
 		$connection->method('tablePrefix')->willReturn('app_');

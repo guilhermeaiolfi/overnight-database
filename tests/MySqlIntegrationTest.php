@@ -18,9 +18,11 @@ use ON\Database\Query\Expr;
 use ON\Database\Query\Write\PersistenceCommand;
 use ON\Database\Schema\Builder\TableBlueprint;
 use ON\Database\Schema\ForeignKeyAction;
+use ON\Database\Sql\Dialect\Capability;
 use PDO;
 use PDOException;
 use PDOStatement;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
 
@@ -69,6 +71,84 @@ final class MySqlIntegrationTest extends TestCase
 			$schema->table($table)->drop(ifExists: true);
 		}
 		$this->tablesToCleanup = [];
+	}
+
+	public function testExplicitIdWithDifferentCasingIsNeverTreatedAsGenerated(): void
+	{
+		self::assertNotNull($this->db);
+		$this->tablesToCleanup[] = 'notes';
+		$name = $this->config->tablePrefix . 'notes';
+		$this->db->sql("CREATE TABLE $name (ID INT AUTO_INCREMENT PRIMARY KEY, title VARCHAR(50)) ENGINE=InnoDB");
+		$this->db->insert(PersistenceCommand::insert('notes', ['title' => 'first']));
+		$command = PersistenceCommand::insert('notes', ['id' => 99, 'title' => 'second'], ['ID', 'title']);
+		$result = $this->db->insert($command);
+		self::assertSame(['ID' => 99, 'title' => 'second'], $result->firstRow());
+		self::assertNull($result->generatedId);
+	}
+
+	public function testInsertDiscoversAnAlternateCompositeKeyForADefaultPrimaryKey(): void
+	{
+		self::assertNotNull($this->db);
+		$this->tablesToCleanup[] = 'alternate_notes';
+		$name = $this->config->tablePrefix . 'alternate_notes';
+		$this->db->sql("CREATE TABLE $name (note_key VARCHAR(12) PRIMARY KEY DEFAULT '0042', Tenant INT, Slug VARCHAR(20), UNIQUE(Tenant, Slug)) ENGINE=InnoDB");
+		$command = PersistenceCommand::insert('alternate_notes', ['tenant' => 1, 'slug' => 'first'], ['note_key']);
+		self::assertSame(['note_key' => '0042'], $this->db->insert($command)->firstRow());
+	}
+
+	public function testMatchingAcceptsMixedCaseTableAndDottedIndexName(): void
+	{
+		self::assertNotNull($this->db);
+		$db = $this->db;
+		$this->tablesToCleanup[] = 'Links';
+		$name = $this->config->tablePrefix . 'Links';
+		$db->sql("CREATE TABLE $name (id INT AUTO_INCREMENT PRIMARY KEY, code INT NOT NULL, UNIQUE KEY `v1.code` (code)) ENGINE=InnoDB");
+		$command = PersistenceCommand::insert('Links', ['code' => 1], ['id']);
+		self::assertSame(['id' => 1], $db->insertOrMatch($command, ['code'])->firstRow());
+		self::assertSame(1, $db->insertOrMatch($command, ['code'])->matchedRows);
+	}
+
+	#[TestWith([false])]
+	#[TestWith([true])]
+	public function testMatchingInsertRespectsSnapshotIsolation(bool $snapshot): void
+	{
+		self::assertNotNull($this->db);
+		$db = $this->db;
+		if ($snapshot) {
+			if (! self::hasInnoDbSnapshotIsolation($db)) {
+				self::markTestSkipped('Requires MariaDB with innodb_snapshot_isolation.');
+			}
+			$db->sql('SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+			$db->sql('SET SESSION innodb_snapshot_isolation = ON');
+		} else {
+			self::allowCurrentLockingReadsAfterSnapshot($db);
+		}
+		$this->tablesToCleanup[] = 'links';
+		$name = $this->config->tablePrefix . 'links';
+		$db->sql("CREATE TABLE $name (id INT AUTO_INCREMENT PRIMARY KEY, owner_id INT, target_id INT, note VARCHAR(20), UNIQUE(owner_id, target_id)) ENGINE=InnoDB");
+		$second = Database::connect($this->config);
+		$match = ['owner_id', 'target_id'];
+		$command = PersistenceCommand::insert('links', ['owner_id' => 1, 'target_id' => 2, 'note' => 'proposal'], ['id']);
+		try {
+			$db->transaction(static function () use ($db, $second, $command, $match, $name): void {
+				self::assertSame([], $db->table('links')->select('id')->fetchAll());
+				$second->sql("INSERT INTO $name VALUES (42, 1, 2, 'winner')");
+				$result = $db->insertOrMatch($command, $match);
+				self::assertSame(1, $result->matchedRows);
+				self::assertSame(['id' => 42], $result->firstRow());
+			});
+				self::assertFalse($snapshot);
+		} catch (QueryExecutionException|TransactionException $error) {
+			if (! $snapshot) {
+				throw $error;
+			}
+			$failure = $error instanceof TransactionException ? $error->getPrevious() : $error;
+			self::assertInstanceOf(QueryExecutionException::class, $failure);
+			$driver = $failure->getPrevious();
+			self::assertInstanceOf(PDOException::class, $driver);
+			self::assertSame(1020, $driver->errorInfo[1] ?? null);
+		}
+		self::assertSame([['note' => 'winner']], $db->table('links')->select('note')->fetchAll());
 	}
 
 	public function testOrdinaryReturningUsesDiscoveredKeysAndPreservesScopes(): void
@@ -271,7 +351,7 @@ final class MySqlIntegrationTest extends TestCase
 	{
 		self::assertNotNull($this->db);
 		$other = $this->db;
-		if ($other->dialect()->supportsDeleteReturning()) {
+		if ($other->dialect()->supports(Capability::DeleteReturning)) {
 			self::markTestSkipped('Requires the locking DELETE fallback.');
 		}
 		$this->tablesToCleanup[] = 'images';
@@ -482,7 +562,7 @@ final class MySqlIntegrationTest extends TestCase
 		});
 
 		$db->transaction(static function () use ($db): void {
-			$insert = PersistenceCommand::insertDefaults('notes');
+			$insert = PersistenceCommand::insertDefaults('notes', ['id']);
 			$result = $db->execute($insert);
 			self::assertSame(1, $result->affectedRows);
 			self::assertNotNull($result->generatedId);
@@ -504,7 +584,7 @@ final class MySqlIntegrationTest extends TestCase
 	{
 		self::assertNotNull($this->db);
 		$db = $this->db;
-		if ($db->dialect()->supportsInsertReturning() || $db->dialect()->supportsDeleteReturning()) {
+		if ($db->dialect()->supports(Capability::InsertReturning) || $db->dialect()->supports(Capability::DeleteReturning)) {
 			self::markTestSkipped('Requires a server without native INSERT and DELETE RETURNING.');
 		}
 		$this->tablesToCleanup[] = 'individual_notes';
@@ -513,8 +593,8 @@ final class MySqlIntegrationTest extends TestCase
 		$trigger = $db->dialect()->quoteIdentifier($table->qualifiedName() . '_stamp');
 		$db->sql("CREATE TABLE {$quotedTable} (note_key BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, title VARCHAR(30), stamp INT DEFAULT 0) ENGINE=InnoDB");
 		$db->sql("CREATE TRIGGER {$trigger} BEFORE INSERT ON {$quotedTable} FOR EACH ROW SET NEW.stamp = 17");
-		$insert = PersistenceCommand::insert('individual_notes', ['title' => 'draft'], ['note_key', 'stamp'], generatedIdColumn: 'note_key');
-		$result = $db->executeInsert($insert, [['note_key']], autoIncrement: true);
+		$insert = PersistenceCommand::insert('individual_notes', ['title' => 'draft'], ['note_key', 'stamp']);
+		$result = $db->insert($insert);
 		self::assertSame(1, $result->generatedId);
 		self::assertSame([['note_key' => 1, 'stamp' => 17]], $result->rows);
 
@@ -566,7 +646,7 @@ final class MySqlIntegrationTest extends TestCase
 		self::assertSame('utf8mb4_unicode_ci', $meta->collation);
 
 		// Insert a row before widening + renaming column
-		$u = $db->table('users')->insert(['name' => 'Ana'])->execute();
+		$u = $db->table('users')->insert(['name' => 'Ana'])->returning('id')->execute();
 		$db->table('employee_relationships')->insert([
 			'user_id' => $u->generatedId,
 			'document_number' => 'DOC-001',

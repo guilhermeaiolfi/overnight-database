@@ -7,6 +7,7 @@ namespace ON\Database\Sql;
 use InvalidArgumentException;
 use ON\Database\ConnectionInterface;
 use ON\Database\DatabaseFamily;
+use ON\Database\Exception\UniqueConstraintViolation;
 use ON\Database\Exception\UnsafeWriteException;
 use ON\Database\Exception\UnsupportedOperationException;
 use ON\Database\Pdo\PdoConnection;
@@ -20,6 +21,7 @@ use ON\Database\Query\Write\WriteIdentity;
 use ON\Database\Query\Write\WriteOperation;
 use ON\Database\Query\Write\WriteResult;
 use ON\Database\Schema\SchemaNaming;
+use ON\Database\Sql\Dialect\Capability;
 use ON\Database\Sql\Dialect\DialectFactory;
 use ON\Database\Sql\Dialect\DialectInterface;
 
@@ -30,118 +32,167 @@ final readonly class SqlWriteExecutor
 {
 	private SqlWriteCompiler $compiler;
 	private DialectInterface $dialect;
+	private WriteIdentityResolver $identities;
 
 	public function __construct(
 		private ConnectionInterface $connection,
 		?DialectInterface $dialect = null,
 	) {
 		$this->dialect = $dialect ?? DialectFactory::forConnection($connection);
+		$this->identities = new WriteIdentityResolver($connection, $this->dialect);
 		$this->compiler = new SqlWriteCompiler($this->dialect, $connection->tablePrefix());
 	}
 
-	/** @param list<list<string>> $uniqueKeys */
-	public function executeInsert(
-		PersistenceCommand $command,
-		array $uniqueKeys,
-		bool $autoIncrement = false,
-		?string $sequence = null,
-	): WriteResult {
-		return $this->insertReturning($command, $uniqueKeys, $autoIncrement, $sequence);
+	public function clearSchemaCache(): void
+	{
+		$this->identities->clear();
 	}
 
-	/** @param list<list<string>> $uniqueKeys */
-	private function insertReturning(
-		PersistenceCommand $command,
-		array $uniqueKeys,
-		bool $autoIncrement,
-		?string $sequence,
-		?WriteIdentity $metadata = null,
-	): WriteResult {
+	public function insert(PersistenceCommand $command): WriteResult
+	{
 		if ($command->operation !== WriteOperation::INSERT) {
 			throw new InvalidArgumentException('An individual INSERT requires an INSERT command.');
 		}
 		if ($command->returning === []) {
-			return $this->execute($this->insertCommand($command, [], null));
+			return $this->executeStatement($command);
 		}
 
-		$returning = in_array('*', $command->returning, true) ? ['*'] : array_values(array_unique($command->returning));
-		$identityColumn = $this->missingInsertIdentity($command, $metadata);
-		$idOnly = $identityColumn !== null && $returning === [$identityColumn];
-		if ($metadata === null && $identityColumn !== null) {
-			array_unshift($uniqueKeys, [$identityColumn]);
+		return $this->connection->transaction(fn () => $this->insertReturning($command));
+	}
+
+	/** @param list<string> $matchColumns */
+	public function insertOrMatch(PersistenceCommand $command, array $matchColumns): WriteResult
+	{
+		if ($command->operation !== WriteOperation::INSERT || $command->conflictColumns !== null) {
+			throw new InvalidArgumentException('Matching requires a strict INSERT command.');
 		}
-		foreach ($uniqueKeys as $columns) {
-			if ($columns === [] || in_array('', array_map('trim', $columns), true)) {
-				throw new InvalidArgumentException('INSERT unique keys must contain physical column names.');
+		$identity = new WriteIdentity($matchColumns);
+		$required = $identity->getValues($command->values, $this->dialect);
+		if ($required === null) {
+			throw new InvalidArgumentException('Match columns require non-null finite scalar values.');
+		}
+		$family = $this->dialect->family();
+		if ($family !== DatabaseFamily::Sqlite && ! $this->dialect->supports(Capability::SelectForUpdate)) {
+			throw new UnsupportedOperationException('Insert matching requires transactional conflict detection and locking reads.');
+		}
+		$insert = function () use ($command, $identity): WriteResult {
+			$write = $command->returning === []
+				? $this->executeStatement($command)
+				: $this->insertReturning($command, $identity);
+			if ($write->affectedRows !== 1) {
+				throw new UnsafeWriteException('The INSERT did not establish a row.');
+			}
+
+			return $write;
+		};
+		// Roll back the strict insert and any trigger effects before recovery.
+		$operation = function () use ($command, $insert, $required): WriteResult {
+			try {
+				return $this->connection->transaction($insert);
+			} catch (UniqueConstraintViolation $error) {
+				return $this->existingInsert($command, $required, $error);
+			}
+		};
+
+		return $this->connection->isInTransaction() === true ? $operation() : $this->connection->transaction($operation);
+	}
+
+	/** @param non-empty-array<string, scalar> $required */
+	private function existingInsert(PersistenceCommand $command, array $required, UniqueConstraintViolation $error): WriteResult
+	{
+		$table = SchemaNaming::tableName(SchemaNaming::qualifyTable($command->table, $this->connection->tablePrefix()));
+		if ($error->table !== null && ! $this->sameTable($error->table, $table)) {
+			throw $error;
+		}
+		$lock = $this->dialect->supports(Capability::SelectForUpdate);
+		// Only an exact SQLite diagnostic proves existence without a read.
+		// Another unique index may have failed first, so otherwise check the requested tuple.
+		if (! $lock && $command->returning === [] && $error->table !== null
+			&& count($required) === count($error->columns)
+			&& array_udiff(array_keys($required), $error->columns, 'strcasecmp') === []) {
+			return new WriteResult(0, matchedRows: 1);
+		}
+
+		$columns = $command->returning === [] ? [array_key_first($required)] : $this->getProjection($command);
+		$query = $this->selectByKey($command->table, $columns, $this->keyConditions($command->table, $required))->limit(2);
+		$rows = $lock ? $query->fetchAllForUpdate() : $query->fetchAll();
+		if ($rows === []) {
+			throw $error;
+		}
+		if (count($rows) > 1 || ($command->returning !== [] && ! $this->hasColumns($rows[0], $columns))) {
+			throw new UnsafeWriteException('INSERT match requires one row with every requested column.');
+		}
+
+		return new WriteResult(0, rows: $command->returning === [] ? [] : $rows, matchedRows: 1);
+	}
+
+	/** Runs inside the transaction that owns the INSERT and its verification. */
+	private function insertReturning(PersistenceCommand $command, ?WriteIdentity $match = null): WriteResult
+	{
+		$table = $command->table;
+		$values = $command->values;
+		$returning = $this->getProjection($command);
+		$primary = $match === null ? $this->identities->primary($table) : null;
+		$identity = $match ?? $primary;
+		$key = $identity?->getValues($values, $this->dialect);
+		$generated = null;
+		if ($key === null && $primary !== null && count($primary->columns) === 1) {
+			$column = $this->dialect->findColumn($values, $primary->columns[0]);
+			if ($column === null || $values[$column] === null) {
+				$generated = $primary->columns[0];
 			}
 		}
-
-		$knownKey = $this->findInsertKey($uniqueKeys, $command->values);
-		// SQL Server rejects OUTPUT without INTO on tables with enabled INSERT triggers.
-		$native = $this->dialect->supportsInsertReturning()
-			&& (! $this->dialect->usesOutputClause() || ($knownKey === [] && ! ($autoIncrement && $identityColumn !== null)));
-		if (! $native && $metadata?->autoIncrement && $this->dialect->family()->isMySqlFamily()
-			&& $knownKey !== [] && reset($knownKey) == 0
-		) {
-			// NO_AUTO_VALUE_ON_ZERO changes whether zero is literal or generates another id.
+		$lastId = $generated !== null && $primary->autoIncrement;
+		// Prefer a known key on SQL Server, where triggers can prohibit OUTPUT.
+		$native = $this->dialect->supports(Capability::InsertReturning) && ! ($this->dialect->usesOutputClause() && $key !== null);
+		if ($identity === null || (! $native && $key === null && ! $lastId)) {
+			$identity = $this->identities->alternate($table, $values)
+				?? throw new UnsupportedOperationException('INSERT RETURNING requires a stable unique key for readback.');
+			$key = $identity->getValues($values, $this->dialect);
+			$native = false;
+		}
+		if (! $native && $identity->autoIncrement && $key !== null && reset($key) == 0
+			&& $this->dialect->family()->is(DatabaseFamily::MySQL, DatabaseFamily::MariaDB)) {
 			throw new UnsupportedOperationException('Omit the auto-increment key instead of supplying an ambiguous zero.');
 		}
-		$canUseLastId = $identityColumn !== null && ($autoIncrement || $sequence !== null);
-		if ($uniqueKeys === [] || (! $native && $knownKey === [] && ! $canUseLastId)) {
+
+		$columns = $native ? $identity->columns : [];
+		$insert = $values === []
+			? PersistenceCommand::insertDefaults($table, $columns)
+			: PersistenceCommand::insert($table, $values, $columns, $command->conflictColumns);
+		$write = $this->executeStatement($insert);
+		if ($write->affectedRows === 0) {
+			return $write;
+		}
+		$this->requireAtMostOneRow($write->affectedRows, 'An INSERT');
+		if ($native) {
+			$key = $identity->getValues($write->firstRow() ?? [], $this->dialect);
+		} elseif ($lastId) {
+			$id = $this->connection->lastInsertId();
+			if ($id !== false && $id !== '' && ($id !== '0' || $this->dialect->family() === DatabaseFamily::Sqlite)) {
+				$key = [$generated => ctype_digit($id) && (string) (int) $id === $id ? (int) $id : $id];
+			}
+		}
+		if ($key === null) {
 			throw new UnsupportedOperationException('INSERT RETURNING requires a stable unique key for readback.');
 		}
 
-		$nativeColumns = $native ? array_values(array_unique(array_merge(...$uniqueKeys))) : [];
-		$insert = $this->insertCommand(
-			$command,
-			$native && $idOnly ? $returning : $nativeColumns,
-			($native && $idOnly) || (! $native && $canUseLastId) ? $identityColumn : null,
-		);
+		// Native RETURNING can precede AFTER triggers. Only publish verified stored values.
+		$select = $this->selectByKey($table, $returning, $this->keyConditions($table, $key));
+		if ($this->dialect->family() !== DatabaseFamily::SqlServer) {
+			$select->limit(2);
+		}
+		$rows = $this->dialect->getWriteReadback()->fetch($select);
+		if (count($rows) !== 1) {
+			throw new UnsafeWriteException('INSERT RETURNING could not re-read exactly one row by its unique key.');
+		}
+		if (! $this->hasColumns($rows[0], $returning)) {
+			throw new UnsafeWriteException('INSERT readback is missing requested columns.');
+		}
+		$column = $generated === null ? null : $this->dialect->findColumn($rows[0], $generated);
+		$id = $column === null ? null : $rows[0][$column];
 
-		// A projected write verifies even an identity-only result after immediate triggers.
-		$shortcut = $metadata === null && $idOnly;
-		$resultColumn = $metadata === null ? $identityColumn : $command->generatedIdColumn;
-
-		return $this->connection->transaction(function () use (
-			$insert, $uniqueKeys, $native, $returning, $identityColumn, $shortcut, $sequence, $resultColumn, $metadata,
-		): WriteResult {
-			$write = $this->executeStatement($insert, $sequence);
-			if ($write->affectedRows === 0) {
-				return $write;
-			}
-			$this->requireAtMostOneRow($write->affectedRows, 'An INSERT');
-
-			if ($shortcut && $write->generatedId !== null) {
-				return new WriteResult(1, $write->generatedId, [[$identityColumn => $write->generatedId]]);
-			}
-
-			$values = $native ? ($write->firstRow() ?? []) : $insert->values;
-			if ($identityColumn !== null && $write->generatedId !== null) {
-				$values[$identityColumn] = $write->generatedId;
-			}
-			$key = $this->findInsertKey($uniqueKeys, $values);
-			if ($key === []) {
-				throw new UnsupportedOperationException('INSERT RETURNING requires a stable unique key for readback.');
-			}
-
-			$select = $this->selectByKey($insert->table, $returning, $this->keyConditions($insert->table, $key));
-			if ($this->dialect->family() !== DatabaseFamily::SqlServer) {
-				$select->limit(2);
-			}
-			$rows = $this->dialect->family()->isMySqlFamily() ? $select->fetchAllForUpdate() : $select->fetchAll();
-			if (count($rows) !== 1) {
-				throw new UnsafeWriteException('INSERT RETURNING could not re-read exactly one row by its unique key.');
-			}
-			if ($returning !== ['*'] && array_diff($returning, array_keys($rows[0])) !== []) {
-				throw new UnsafeWriteException('INSERT readback is missing requested columns.');
-			}
-			$identity = $resultColumn === null ? null : ($rows[0][$resultColumn] ?? null);
-			if ($metadata === null && $resultColumn !== null && ! is_int($identity) && ! is_string($identity)) {
-				throw new UnsafeWriteException('INSERT RETURNING could not retrieve the generated primary key.');
-			}
-
-			return new WriteResult(1, is_int($identity) || is_string($identity) ? $identity : null, $rows);
-		});
+		return new WriteResult(1, is_int($id) || is_string($id) ? $id : null, $rows);
 	}
 
 	public function compile(PersistenceCommand $command): SqlFragment
@@ -149,59 +200,38 @@ final readonly class SqlWriteExecutor
 		return $this->compiler->compile($command);
 	}
 
-	public function execute(PersistenceCommand $command, ?string $sequence = null): WriteResult
+	public function execute(PersistenceCommand $command): WriteResult
 	{
+		if ($command->operation === WriteOperation::INSERT) {
+			return $this->insert($command);
+		}
 		if ($command->returning === []) {
-			return $this->executeStatement($command, $sequence);
+			return $this->executeStatement($command);
 		}
 
-		if ($command->operation === WriteOperation::DELETE && $this->dialect->supportsDeleteReturning()) {
+		if ($command->operation === WriteOperation::DELETE && $this->dialect->supports(Capability::DeleteReturning)) {
 			$write = $this->executeStatement($command);
 
 			return new WriteResult($write->affectedRows, rows: $write->rows, matchedRows: $write->affectedRows);
 		}
 
-		$identity = $command->identity ?? (new WriteIdentityResolver($this->connection, $this->dialect))->resolve($command->table);
-		if ($command->operation === WriteOperation::INSERT) {
-			return $this->insertReturning($command, [$identity->columns], $identity->autoIncrement, $sequence, $identity);
-		}
+		$identity = $command->identity ?? $this->identities->primary($command->table)
+			?? throw new UnsupportedOperationException('RETURNING requires a stable unique key. Supply WriteIdentity or define a primary key.');
 
 		return (new ReturningExecutor($this->connection, $this->dialect, $this, $identity->columns))->execute($command);
 	}
 
 	/** @internal Execute exactly one already planned statement. */
-	public function executeStatement(PersistenceCommand $command, ?string $sequence = null): WriteResult
+	public function executeStatement(PersistenceCommand $command): WriteResult
 	{
 		$fragment = $this->compiler->compile($command);
-
 		if ($command->returning !== []) {
 			$rows = $this->connection->fetchAll($fragment->sql(), $fragment->parameters());
-			$identity = $command->generatedIdColumn !== null
-				? ($rows[0][$command->generatedIdColumn] ?? null)
-				: null;
 
-			return new WriteResult(
-				affectedRows: count($rows),
-				generatedId: is_int($identity) || is_string($identity) ? $identity : null,
-				rows: $rows,
-			);
+			return new WriteResult(count($rows), rows: $rows);
 		}
 
-		$affected = $this->connection->execute($fragment->sql(), $fragment->parameters());
-		$generatedId = null;
-
-		if ($command->operation === WriteOperation::INSERT && $command->generatedIdColumn !== null && $affected > 0) {
-			$lastId = $this->connection->lastInsertId($sequence);
-			if ($lastId !== false && $lastId !== '' && ($lastId !== '0' || $this->dialect->family() === DatabaseFamily::Sqlite)) {
-				$generatedId = ctype_digit($lastId) && (string) (int) $lastId === $lastId ? (int) $lastId : $lastId;
-			}
-		}
-
-		return new WriteResult(
-			affectedRows: $affected,
-			generatedId: $generatedId,
-			rows: [],
-		);
+		return new WriteResult($this->connection->execute($fragment->sql(), $fragment->parameters()));
 	}
 
 	/** @param array<array-key, mixed> $key */
@@ -224,16 +254,14 @@ final readonly class SqlWriteExecutor
 		$keyConditions = $this->keyConditions($command->table, $key);
 		$columns = array_keys($key);
 
-		foreach (array_keys($command->values) as $column) {
-			foreach ($columns as $keyColumn) {
-				if ($this->sameColumn($column, $keyColumn)) {
-					throw new UnsafeWriteException('An UPDATE by key cannot assign to a key column.');
-				}
+		foreach ($columns as $column) {
+			if ($this->dialect->findColumn($command->values, $column) !== null) {
+				throw new UnsafeWriteException('An UPDATE by key cannot assign to a key column.');
 			}
 		}
 
 		$guard = $this->combineWithKey($command->conditions, $keyConditions);
-		$mysql = $family->isMySqlFamily();
+		$mysql = $family->is(DatabaseFamily::MySQL, DatabaseFamily::MariaDB);
 		$readBeforeUpdate = $mysql && ! ($this->connection instanceof PdoConnection && $this->connection->updateReportsMatchedRows());
 		if ($readBeforeUpdate) {
 			$this->validateRepeatableFilters($command);
@@ -261,7 +289,7 @@ final readonly class SqlWriteExecutor
 			if ($family !== DatabaseFamily::SqlServer) {
 				$after->limit(2);
 			}
-			$rows = $mysql ? $after->fetchAllForUpdate() : $after->fetchAll();
+			$rows = $this->dialect->getWriteReadback()->fetch($after);
 			$this->requireAtMostOneRow(count($rows), 'An UPDATE by key');
 		}
 
@@ -275,17 +303,16 @@ final readonly class SqlWriteExecutor
 			throw new InvalidArgumentException('A DELETE by key requires a DELETE command, a non-empty key and a returning projection.');
 		}
 
-		$family = $this->dialect->family();
-		$native = $this->dialect->supportsDeleteReturning();
+		$native = $this->dialect->supports(Capability::DeleteReturning);
 		if (! $native) {
-			if (! $family->isMySqlFamily() && $family !== DatabaseFamily::PostgreSQL) {
+			if (! $this->dialect->supports(Capability::SelectForUpdate)) {
 				throw new UnsupportedOperationException('DELETE by key requires DELETE RETURNING or SELECT FOR UPDATE.');
 			}
 			$this->validateRepeatableFilters($command);
 		}
 
 		$guard = $this->combineWithKey($command->conditions, $this->keyConditions($command->table, $key));
-		$projection = in_array('*', $command->returning, true) ? ['*'] : $command->returning;
+		$projection = $this->getProjection($command);
 		$delete = PersistenceCommand::delete($command->table, $guard, returning: $native ? $projection : []);
 
 		return $this->connection->transaction(function () use ($delete, $guard, $native, $projection): WriteResult {
@@ -301,7 +328,7 @@ final readonly class SqlWriteExecutor
 			$write = $this->executeStatement($delete);
 			$this->requireAtMostOneRow($write->affectedRows, 'A DELETE by key');
 			$rows = $write->affectedRows === 1 ? ($native ? $write->rows : $before) : [];
-			if ($rows !== [] && $projection !== ['*'] && array_diff($projection, array_keys($rows[0])) !== []) {
+			if ($rows !== [] && ! $this->hasColumns($rows[0], $projection)) {
 				throw new UnsafeWriteException('DELETE RETURNING did not return the requested physical columns.');
 			}
 
@@ -309,63 +336,30 @@ final readonly class SqlWriteExecutor
 		});
 	}
 
-	/** @param list<string> $returning */
-	private function insertCommand(PersistenceCommand $command, array $returning, ?string $identityColumn): PersistenceCommand
+	/** @return list<string> */
+	private function getProjection(PersistenceCommand $command): array
 	{
-		return $command->values === []
-			? PersistenceCommand::insertDefaults($command->table, $returning, $identityColumn)
-			: PersistenceCommand::insert($command->table, $command->values, $returning, $command->conflictColumns, $identityColumn);
-	}
-
-	private function missingInsertIdentity(PersistenceCommand $command, ?WriteIdentity $metadata): ?string
-	{
-		if ($metadata !== null) {
-			// The storage key can be required even if the projection omits it.
-			if (! $metadata->autoIncrement) {
-				return null;
-			}
-			$identity = $metadata->columns[0];
-		} else {
-			$identity = $command->generatedIdColumn;
-			if ($identity === null || (! in_array($identity, $command->returning, true) && ! in_array('*', $command->returning, true))) {
-				return null;
-			}
-		}
-		foreach ($command->values as $column => $value) {
-			if ($value !== null && $this->sameColumn($column, $identity)) {
-				return null;
-			}
-		}
-
-		return $identity;
-	}
-
-	private function sameColumn(string $first, string $second): bool
-	{
-		return $first === $second || ($this->dialect->family() !== DatabaseFamily::PostgreSQL && strcasecmp($first, $second) === 0);
+		return in_array('*', $command->returning, true) ? ['*'] : array_values(array_unique($command->returning));
 	}
 
 	/**
-	 * @param list<list<string>> $uniqueKeys
-	 * @param array<string, mixed> $values
-	 * @return array<string, bool|float|int|string>
+	 * @param array<string, mixed> $row
+	 * @param list<string> $columns
 	 */
-	private function findInsertKey(array $uniqueKeys, array $values): array
+	private function hasColumns(array $row, array $columns): bool
 	{
-		foreach ($uniqueKeys as $columns) {
-			$key = [];
-			foreach ($columns as $column) {
-				$value = $values[$column] ?? null;
-				if (! is_scalar($value) || (is_float($value) && ! is_finite($value))) {
-					continue 2;
-				}
-				$key[$column] = $value;
+		foreach ($columns as $column) {
+			if ($column !== '*' && $this->dialect->findColumn($row, $column) === null) {
+				return false;
 			}
-
-			return $key;
 		}
 
-		return [];
+		return true;
+	}
+
+	private function sameTable(string $first, string $second): bool
+	{
+		return $first === $second || ($this->dialect->family() !== DatabaseFamily::PostgreSQL && strcasecmp($first, $second) === 0);
 	}
 
 	/** @param array<array-key, mixed> $key */

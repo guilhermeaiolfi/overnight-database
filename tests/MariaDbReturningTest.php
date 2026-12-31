@@ -11,6 +11,7 @@ use ON\Database\Exception\UnsupportedOperationException;
 use ON\Database\Query\Condition\ConditionList;
 use ON\Database\Query\Expr;
 use ON\Database\Query\Write\PersistenceCommand;
+use ON\Database\Sql\Dialect\Capability;
 use ON\Database\Sql\Dialect\DialectFactory;
 use ON\Database\Sql\SqlWriteCompiler;
 use PDO;
@@ -52,9 +53,9 @@ final class MariaDbReturningTest extends TestCase
 		$dialect = $this->database($version, $insertOverride)->dialect();
 
 		self::assertSame($family, $dialect->family());
-		self::assertSame($insert, $dialect->supportsInsertReturning(), 'INSERT');
-		self::assertSame($update, $dialect->supportsUpdateReturning(), 'UPDATE');
-		self::assertSame($delete, $dialect->supportsDeleteReturning(), 'DELETE');
+		self::assertSame($insert, $dialect->supports(Capability::InsertReturning), 'INSERT');
+		self::assertSame($update, $dialect->supports(Capability::UpdateReturning), 'UPDATE');
+		self::assertSame($delete, $dialect->supports(Capability::DeleteReturning), 'DELETE');
 	}
 
 	public function testMariaDbWithoutServerMetadataKeepsFamilyDefaults(): void
@@ -63,9 +64,9 @@ final class MariaDbReturningTest extends TestCase
 		$connection->method('family')->willReturn(DatabaseFamily::MariaDB);
 
 		foreach ([DialectFactory::forFamily(DatabaseFamily::MariaDB), DialectFactory::forConnection($connection)] as $dialect) {
-			self::assertTrue($dialect->supportsInsertReturning());
-			self::assertFalse($dialect->supportsUpdateReturning());
-			self::assertFalse($dialect->supportsDeleteReturning());
+			self::assertTrue($dialect->supports(Capability::InsertReturning));
+			self::assertFalse($dialect->supports(Capability::UpdateReturning));
+			self::assertFalse($dialect->supports(Capability::DeleteReturning));
 		}
 	}
 

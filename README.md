@@ -59,6 +59,22 @@ Se o callback ou o commit lançar e a reversão for confirmada, `transaction()` 
 
 Um resultado indeterminado em um savepoint impede o commit da transação externa gerenciada pela mesma conexão, mesmo que o callback externo capture a exceção. Se o chamador abriu a transação diretamente no PDO, cabe a ele encerrá-la com segurança. Em MySQL/MariaDB, o `SchemaBuilder` lança `SchemaException` antes de emitir DDL quando `isInTransaction() === true` para evitar commits implícitos.
 
+O método `DatabaseFamily::is()` compara os bancos indicados de forma exata. Use `$family->is(DatabaseFamily::MySQL)` para MySQL e `$family->is(DatabaseFamily::MySQL, DatabaseFamily::MariaDB)` quando a regra valer para ambos.
+
+Os drivers PDO traduzem violações de unicidade reconhecidas em `UniqueConstraintViolation`, uma subclasse de `QueryExecutionException`. A exceção preserva o SQL, os parâmetros e o erro original em `getPrevious()`.
+
+Consulte os recursos SQL pelo dialeto com `supports(Capability $capability)`. A versão do servidor e as opções da conexão podem alterar a resposta.
+
+```php
+use ON\Database\Sql\Dialect\Capability;
+
+$dialect = $db->dialect();
+$canLock = $dialect->supports(Capability::SelectForUpdate);
+$canReturn = $dialect->supports(Capability::InsertReturning);
+```
+
+Para conferir os valores de uma escrita dentro da transação, use `$db->dialect()->getWriteReadback()->fetch($query)`. O dialeto escolhe a leitura apropriada. MySQL e MariaDB precisam de uma leitura com bloqueio para evitar um snapshot anterior. O PostgreSQL aceita `FOR UPDATE`, mas não exige esse bloqueio para conferir a própria escrita. A confirmação de uma linha concorrente após um INSERT duplicado exige um tratamento separado.
+
 ### Consultas e mutações em tabela física
 
 ```php
@@ -218,7 +234,7 @@ O builder e `Database::execute()` usam a mesma execução. O DELETE devolve os v
 
 Sem projeção, a escrita segue em uma instrução, sem ler o esquema nem abrir transação ou savepoint. `toSql()` continua compilando apenas SQL nativo e pode recusar uma projeção que `execute()` consegue atender em várias instruções.
 
-Quando precisa de uma chave, a biblioteca consulta a chave primária da tabela, respeitando o prefixo e o esquema. Se o mapeamento já conhece uma chave única, forneça os metadados no comando para evitar essa consulta. Exemplo com chave composta:
+Quando precisa de uma chave, a biblioteca consulta a chave primária da tabela, respeitando o prefixo e o esquema. Em UPDATE e DELETE, se o mapeamento já conhece uma chave única, forneça os metadados no comando para evitar essa consulta. Exemplo com chave composta:
 
 ```php
 use ON\Database\Query\Write\WriteIdentity;
@@ -227,57 +243,57 @@ $command = $command->withIdentity(new WriteIdentity(['tenant_id', 'number']));
 $result = $db->execute($command);
 ```
 
-Use `new WriteIdentity(['id'], autoIncrement: true)` se `lastInsertId()` identifica a chave simples gerada. A declaração garante uma tabela transacional e uma chave única, não nula e estável, inclusive em gatilhos. Os componentes devem ser inteiros ou strings em formato de armazenamento. Não reutilize identidades nem altere o esquema durante a operação. A biblioteca recusa atribuições à chave no UPDATE e reverte a escrita se a releitura não confirmar todas as identidades. Uma troca de registros que reutilize as mesmas chaves não é detectável. Tabelas temporárias que ocultam tabelas permanentes exigem metadados explícitos.
+A declaração garante uma tabela transacional e uma chave única, não nula e estável, inclusive em gatilhos. Os componentes devem ser inteiros ou strings em formato de armazenamento. Não reutilize identidades nem altere o esquema durante a operação. A biblioteca recusa atribuições à chave no UPDATE e reverte a escrita se a releitura não confirmar todas as identidades. Uma troca de registros que reutilize as mesmas chaves não é detectável. Tabelas temporárias que ocultam tabelas permanentes exigem metadados explícitos.
 
 - DELETE usa `RETURNING` ou `OUTPUT DELETED` quando disponível, sem descobrir chaves. O fallback captura os valores sob bloqueio e exige que a contagem removida coincida com a seleção.
-- INSERT aceita uma linha ou `insertDefaults()`. Captura a chave pelo retorno nativo, por valores fornecidos ou por uma identidade gerada confiável. Não infere intervalos de IDs. Para chaves compostas geradas sem retorno nativo, forneça outra chave única conhecida.
+- INSERT aceita uma linha ou `insertDefaults()`. Captura a chave pelo retorno nativo, por valores fornecidos ou por uma identidade gerada confiável. Não infere intervalos de IDs. Para chaves compostas geradas sem retorno nativo, a linha precisa conter os valores de outra chave única da tabela.
 - UPDATE obtém as chaves pelo retorno nativo no SQLite ≥ 3.35, PostgreSQL e SQL Server. O SQL Server restringe `OUTPUT` em tabelas com gatilhos habilitados. SQLite antigo sem retorno de UPDATE ou DELETE não oferece o bloqueio exigido pelo fallback.
 - No MySQL e MariaDB, UPDATE usa `SELECT ... FOR UPDATE` mesmo quando o dialeto aceita a sintaxe mas omite correspondências inalteradas. O DELETE sem retorno nativo usa o mesmo bloqueio. Exige InnoDB, filtros repetíveis sobre a própria linha e atribuições simples ou expressões determinísticas aceitas pelo validador. SQL livre, subconsultas e filtros externos são recusados. Os filtros originais e as chaves bloqueadas limitam a escrita, inclusive em READ COMMITTED. A releitura do UPDATE usa bloqueio e as chaves, pois o filtro inicial pode ter mudado.
 - `matchedRows` conta as linhas confirmadas em UPDATE e DELETE com projeção. `affectedRows` preserva a contagem do driver, inclusive com `FOUND_ROWS`. Um UPDATE sem mudança pode ter `affectedRows = 0` e ainda devolver linhas.
 - A operação composta usa transação ou savepoint. As releituras usam lotes de até 900 parâmetros para chaves usuais. Há uma única escrita na tabela alvo. Se as chaves adicionais ultrapassarem 65.535 parâmetros no MySQL, o executor carrega os pares ou tuplas em lotes numa tabela temporária InnoDB e a remove em `finally`. São necessários privilégios e configuração de replicação compatíveis com `CREATE TEMPORARY TABLE ... AS SELECT`. Uma recusa do servidor interrompe a operação. MariaDB recusa o excesso antes da escrita. O comando original precisa caber sozinho nos limites do driver. O resultado e as chaves ficam em memória.
 
-`readBackBy()` permanece para compatibilidade. Os métodos individuais abaixo continuam disponíveis para contratos específicos, como pós-condições ou várias chaves alternativas. Veja também o [contrato proposto para ON\Data](ON_DATA_HANDOFF.md).
+`readBackBy()` permanece para compatibilidade. Os métodos individuais abaixo continuam disponíveis para contratos específicos, como pós-condições de atualização ou a busca por uma chave única em caso de conflito. Veja também o [contrato proposto para ON\Data](ON_DATA_HANDOFF.md).
 
 Para exigir que todas as linhas ainda satisfaçam um filtro após o UPDATE, use `$update->readBackBy('id')->requiring($conditions)`. Passe uma `ConditionList` ou uma função que devolve essa lista. A função só é chamada se houver chaves, uma vez após a escrita e antes do primeiro lote de releitura. O filtro inicial continua valendo somente para a seleção e a escrita.
 
 Se alguma linha ficar fora do filtro final, a operação reverte o UPDATE e lança `ReadbackConditionException`. Só nesse caso é feita uma consulta adicional das chaves ausentes para distinguir a perda de visibilidade de uma mudança de identidade. Uma chave que desapareceu continua causando `UnsafeWriteException`. Nenhum resultado parcial é publicado.
 
-Quando um INSERT usa `RETURNING`, `WriteResult::$generatedId` vem da coluna de identidade retornada, que por padrão é `id`. Se `returning()` omitir essa coluna, `generatedId` será `null` mesmo que o executor precise de `lastInsertId()` internamente para reler a linha. Para uma chave com outro nome físico, informe `generatedIdColumn` ao criar o comando.
+### Inserir uma linha
+
+`Database::insert($command)`, `Database::execute($command)` e o builder usam o mesmo caminho. Informe a projeção em `returning`, inclusive a chave quando precisar dela.
 
 ```php
 use ON\Database\Query\Write\PersistenceCommand;
 
-$result = $db->execute(PersistenceCommand::insert(
-    'notes',
-    ['title' => 'Rascunho'],
-    returning: ['note_key'],
-    generatedIdColumn: 'note_key',
-));
+$insert = PersistenceCommand::insert('notes', ['title' => 'draft'], returning: ['note_key', 'stamp']);
+$result = $db->insert($insert);
+$row = $result->firstRow();
 ```
 
-`insertDefaults()` aceita o mesmo argumento. Em um INSERT sem `RETURNING`, o executor consulta `lastInsertId()` após uma escrita bem-sucedida. Passe `generatedIdColumn: null` para dispensar essa busca quando não houver projeção.
+Sem projeção, a operação executa apenas o INSERT. Não consulta o esquema nem `lastInsertId()`. O resultado tem `rows` vazio e `generatedId` nulo. Com projeção, `generatedId` contém a chave primária simples gerada quando ela foi solicitada e é uma string ou um inteiro. Use `firstRow()` para obter os componentes de chaves compostas.
 
-### INSERT individual e retorno do estado final
+A biblioteca descobre a chave primária física da tabela. Usa o retorno nativo ou, para uma identidade automática confirmada pelo esquema, `lastInsertId()`. Se a chave primária não estiver disponível, procura um índice único completo com valores escalares não nulos na linha enviada. Índices parciais e expressões não servem para essa busca. Não é necessário informar chaves, opções de geração ou sequências. O SQLite aceita a chave gerada zero. MySQL e MariaDB recusam zero ambíguo.
 
-Use `Database::executeInsert($command, $uniqueKeys, $autoIncrement, $sequence)` com `PersistenceCommand::insert()` ou `insertDefaults()`. Informe as chaves únicas declaradas como listas de nomes físicos, com a chave primária primeiro. Os valores de chave fornecidos devem ser escalares já convertidos para os tipos de armazenamento. A chave escolhida para a releitura deve identificar a linha durante toda a operação, inclusive após os gatilhos.
+As chaves usadas na releitura precisam permanecer estáveis até o fim da operação. A releitura confirma os valores após gatilhos imediatos. Sem chave confiável, ou se a releitura não identificar exatamente uma linha, a operação falha. Use tabelas transacionais. Não oculte tabelas permanentes com tabelas temporárias de mesmo nome.
+
+Cada `Database` guarda os metadados consultados por tabela. Alterações pelo construtor de esquema e chamadas a `Database::sql()` invalidam o cache. Depois de mudar o esquema ou o namespace por outra via, chame `$db->clearSchemaCache()` antes da próxima escrita.
+
+### Inserir ou confirmar uma linha existente
+
+Use `insertOrMatch()` para garantir a existência de uma linha sem alterar dados já gravados. Informe somente as colunas físicas de comparação. A combinação deve ser estável, ter valores escalares finitos e não nulos e identificar uma única linha por uma restrição do banco. Os demais valores só se aplicam à inserção.
 
 ```php
-$insert = PersistenceCommand::insert(
-    'notes',
-    ['slug' => 'rascunho'],
-    returning: ['note_key', 'db_stamp'],
-    generatedIdColumn: 'note_key',
-);
-$created = $db->executeInsert($insert, [['note_key'], ['slug']], autoIncrement: true);
+$user = PersistenceCommand::insert('users', ['email' => 'alice@example.org', 'username' => 'bob'], ['id', 'username']);
+$result = $db->insertOrMatch($user, ['email']);
 ```
 
-Inclua em `returning` todas as colunas físicas necessárias, inclusive a chave primária a recuperar. `'*'` devolve a linha completa. Passe `generatedIdColumn: null` se a chave foi informada ou se ela é composta. Use `autoIncrement: true` somente quando `lastInsertId()` identifica a chave primária simples gerada por esse INSERT no driver em uso.
+Se o e-mail for de Alice e o nome de usuário pertencer a Bob, a operação retorna os dados de Alice e mantém as duas linhas intactas. Se o e-mail não existir, o erro de duplicidade é propagado. Se várias linhas corresponderem, a operação falha. O INSERT comum continua estrito.
 
-Quando o driver recupera a chave gerada por uma sequência nomeada, informe `sequence: 'notes_id_seq'`. No fallback, a sequência habilita `lastInsertId($sequence)` mesmo com `autoIncrement: false`. O SQLite aceita o retorno `'0'` como a chave inteira `0`. MySQL e MariaDB descartam `'0'` como ausência de identidade gerada.
+Uma inserção afeta uma linha. Uma correspondência existente tem `affectedRows` igual a zero e `matchedRows` igual a um. Nos dois casos, `rows` contém somente a projeção solicitada. Sem projeção, `rows` fica vazio. Solicite as próprias colunas de comparação se precisar da grafia ou dos tipos armazenados. Para obter a chave gerada, inclua a coluna na projeção. Sem RETURNING nativo, a leitura usa as colunas de comparação.
 
-- Uma projeção vazia executa somente o INSERT e devolve a contagem de linhas. Quando a projeção pede apenas a identidade gerada, o retorno nativo ou `lastInsertId()` pode dispensar o SELECT. Uma chave textual gerada por padrão ou gatilho pode ser obtida pelo retorno nativo ou pela releitura com outra chave única conhecida.
-- Havendo outros campos na projeção, a releitura por chave obtém os valores após os gatilhos imediatos, inclusive no SQLite com `RETURNING`. MySQL e MariaDB usam uma releitura `FOR UPDATE`. O SQL Server pode usar a chave fornecida ou `lastInsertId()` para evitar `OUTPUT` quando o banco restringe seu uso com gatilhos.
-- Um conflito ignorado pelo dialeto devolve zero linhas afetadas, `rows` vazio e `generatedId = null`. Se faltar uma chave confiável para o fallback, a operação é recusada assim que isso puder ser verificado. Se a releitura encontrar zero ou várias linhas, a escrita é revertida em tabelas transacionais. Operações com retorno usam transação própria ou savepoint em uma transação ativa.
+Não use esta operação com gatilhos que alteram as colunas de comparação ou geram violações de unicidade em outras tabelas. Alguns drivers não identificam a tabela de origem do erro.
+
+A operação exige transações e savepoints. SQLite pode confirmar uma chave exata sem releitura quando não há projeção. MySQL, MariaDB e PostgreSQL usam leitura com bloqueio. No MariaDB com `innodb_snapshot_isolation` ativo, ou no PostgreSQL com isolamento de snapshot, uma inserção concorrente pode causar erro em vez de uma confirmação. Se a linha sumir ou não estiver visível, o erro é propagado. A operação recusa SQL Server porque o caminho atual não garante o bloqueio necessário.
 
 ### UPDATE por chave e releitura do estado final
 

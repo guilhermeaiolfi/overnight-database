@@ -4,11 +4,35 @@ declare(strict_types=1);
 
 namespace ON\Database\Sql\Dialect;
 
+use ON\Database\DatabaseFamily;
+use ON\Database\Query\Write\WriteReadback;
 use ON\Database\Schema\StorageType;
 use ON\Database\Sql\SqlFragment;
 
 abstract class AbstractDialect implements DialectInterface
 {
+	public function getWriteReadback(): WriteReadback
+	{
+		return WriteReadback::Standard;
+	}
+
+	/** Resolve catalog, command and driver spellings without renaming the returned row. */
+	public function findColumn(array $row, string $column): ?string
+	{
+		if (array_key_exists($column, $row)) {
+			return $column;
+		}
+		if ($this->family() !== DatabaseFamily::PostgreSQL) {
+			foreach ($row as $name => $_) {
+				if (strcasecmp($name, $column) === 0) {
+					return $name;
+				}
+			}
+		}
+
+		return null;
+	}
+
 	public function quoteQualified(string ...$identifiers): string
 	{
 		return implode('.', array_map($this->quoteIdentifier(...), $identifiers));

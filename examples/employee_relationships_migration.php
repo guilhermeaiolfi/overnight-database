@@ -134,7 +134,7 @@ $runScenario = static function (string $parentColumnName): void {
 	);
 
 	// Verifica FK ON DELETE CASCADE
-	$user = $db->table('users')->insert(['name' => 'Maria'])->execute();
+	$user = $db->table('users')->insert(['name' => 'Maria'])->returning('id')->execute();
 	$db->table('employee_relationships')->insert([
 		'user_id' => $user->generatedId,
 		'employment_type' => 'clt',

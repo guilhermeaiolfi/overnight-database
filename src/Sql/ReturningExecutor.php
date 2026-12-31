@@ -19,8 +19,10 @@ use ON\Database\Query\SelectBuilder;
 use ON\Database\Query\Write\PersistenceCommand;
 use ON\Database\Query\Write\UpdateReadback;
 use ON\Database\Query\Write\WriteOperation;
+use ON\Database\Query\Write\WriteReadback;
 use ON\Database\Query\Write\WriteResult;
 use ON\Database\Schema\SchemaNaming;
+use ON\Database\Sql\Dialect\Capability;
 use ON\Database\Sql\Dialect\DialectInterface;
 
 /** @internal Set-based UPDATE readback and locked DELETE preimages. */
@@ -60,11 +62,11 @@ final readonly class ReturningExecutor
 		}
 
 		// A failed verification must also undo the write when the caller catches it inside a transaction.
-		return $this->connection->transaction(function () use ($command, $family): WriteResult {
-			if ($family->isMySqlFamily()) {
+		return $this->connection->transaction(function () use ($command): WriteResult {
+			if ($this->dialect->getWriteReadback() === WriteReadback::Locked) {
 				return $this->lockedWrite($command);
 			}
-			if ($command->operation !== WriteOperation::UPDATE || ! $this->dialect->supportsUpdateReturning()) {
+			if ($command->operation !== WriteOperation::UPDATE || ! $this->dialect->supports(Capability::UpdateReturning)) {
 				throw new UnsupportedOperationException('Cannot capture affected keys on this dialect.');
 			}
 
@@ -72,7 +74,7 @@ final readonly class ReturningExecutor
 				$command->table, $command->values, $command->conditions, $command->all, $this->key,
 			));
 
-			return $this->readBack($command, $this->uniqueTuples($this->key, $write->rows), $write->affectedRows, false);
+			return $this->readBack($command, $this->uniqueTuples($this->key, $write->rows), $write->affectedRows);
 		});
 	}
 
@@ -140,7 +142,7 @@ final readonly class ReturningExecutor
 			return new WriteResult(count($rows), rows: $rows, matchedRows: count($rows));
 		}
 
-		return $this->readBack($command, $tuples, $write->affectedRows, true);
+		return $this->readBack($command, $tuples, $write->affectedRows);
 	}
 
 	/**
@@ -175,7 +177,7 @@ final readonly class ReturningExecutor
 	}
 
 	/** @param array<string, list<int|string>> $keys */
-	private function readBack(PersistenceCommand $command, array $keys, int $affected, bool $lock): WriteResult
+	private function readBack(PersistenceCommand $command, array $keys, int $affected): WriteResult
 	{
 		$columns = $command->returning;
 		$visible = array_flip($columns);
@@ -190,7 +192,9 @@ final readonly class ReturningExecutor
 			}
 			// Keep the usual batch size unless the guard competes for MySQL placeholders.
 			$parameters = count($base->toSql()->parameters());
-			$budget = $lock ? min($budget, self::MYSQL_PARAMETER_LIMIT - $parameters) : max(count($this->key), $budget - $parameters);
+			$budget = $this->dialect->family()->is(DatabaseFamily::MySQL, DatabaseFamily::MariaDB)
+				? min($budget, self::MYSQL_PARAMETER_LIMIT - $parameters)
+				: max(count($this->key), $budget - $parameters);
 			if ($budget < count($this->key)) {
 				throw new UnsupportedOperationException('No parameter space for guarded readback keys.');
 			}
@@ -199,7 +203,7 @@ final readonly class ReturningExecutor
 		$rows = [];
 		foreach (array_chunk($keys, $batchSize, true) as $expected) {
 			$query = $base->copy()->where($this->restrictTo($this->key, $expected));
-			$stored = $lock ? $query->fetchAllForUpdate() : $query->fetchAll();
+			$stored = $this->dialect->getWriteReadback()->fetch($query);
 			foreach ($stored as $row) {
 				$token = serialize($this->tuple($this->key, $row));
 				if (! isset($expected[$token])) {
@@ -213,7 +217,7 @@ final readonly class ReturningExecutor
 			}
 			if ($expected !== []) {
 				if ($conditions !== null) {
-					$this->checkMissingKeys($command, $expected, $lock);
+					$this->checkMissingKeys($command, $expected);
 				}
 				throw new UnsafeWriteException('UPDATE readback could not confirm every key.');
 			}
@@ -223,12 +227,12 @@ final readonly class ReturningExecutor
 	}
 
 	/** @param array<string, list<int|string>> $missing */
-	private function checkMissingKeys(PersistenceCommand $command, array $missing, bool $lock): void
+	private function checkMissingKeys(PersistenceCommand $command, array $missing): void
 	{
 		// Probe identities only on failure. Never expose the rejected projection.
 		$query = (new SelectBuilder($this->connection, $this->dialect, $command->table, columns: $this->key))
 			->where($this->restrictTo($this->key, $missing));
-		$rows = $lock ? $query->fetchAllForUpdate() : $query->fetchAll();
+		$rows = $this->dialect->getWriteReadback()->fetch($query);
 		$present = $this->uniqueTuples($this->key, $rows);
 		if (count($present) === count($missing) && array_diff_key($missing, $present) === []) {
 			throw new ReadbackConditionException('Stored rows failed the UPDATE readback conditions.');

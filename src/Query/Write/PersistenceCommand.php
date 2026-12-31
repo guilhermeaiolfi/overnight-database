@@ -28,7 +28,6 @@ final readonly class PersistenceCommand implements WriteCommand
 		public bool $all = false,
 		public array $returning = [],
 		public ?array $conflictColumns = null,
-		public ?string $generatedIdColumn = null,
 		public ?WriteIdentity $identity = null,
 	) {
 		if (trim($table) === '') {
@@ -42,14 +41,12 @@ final readonly class PersistenceCommand implements WriteCommand
 	 * @param array<string, mixed> $values
 	 * @param list<string> $returning
 	 * @param list<string>|null $conflictColumns
-	 * @param string|null $generatedIdColumn Physical identity column, or null to skip identity lookup.
 	 */
 	public static function insert(
 		string $table,
 		array $values,
 		array $returning = [],
 		?array $conflictColumns = null,
-		?string $generatedIdColumn = 'id',
 	): self {
 		if ($values === []) {
 			throw new InvalidArgumentException('INSERT requires at least one column value.');
@@ -61,20 +58,17 @@ final readonly class PersistenceCommand implements WriteCommand
 			values: $values,
 			returning: $returning,
 			conflictColumns: $conflictColumns,
-			generatedIdColumn: $generatedIdColumn,
 		);
 	}
 
 	/**
 	 * @param list<string> $returning
-	 * @param string|null $generatedIdColumn Physical identity column, or null to skip identity lookup.
 	 */
 	public static function insertDefaults(
 		string $table,
 		array $returning = [],
-		?string $generatedIdColumn = 'id',
 	): self {
-		return new self(WriteOperation::INSERT, $table, returning: $returning, generatedIdColumn: $generatedIdColumn);
+		return new self(WriteOperation::INSERT, $table, returning: $returning);
 	}
 
 	/**
@@ -120,12 +114,16 @@ final readonly class PersistenceCommand implements WriteCommand
 		);
 	}
 
-	/** Supply trusted schema metadata without changing the projection or filters. */
+	/** Supply a stable UPDATE or DELETE key without changing the projection or filters. */
 	public function withIdentity(WriteIdentity $identity): self
 	{
+		if ($this->operation === WriteOperation::INSERT) {
+			throw new InvalidArgumentException('INSERT readback uses the table definition.');
+		}
+
 		return new self(
 			$this->operation, $this->table, $this->values, $this->conditions, $this->all,
-			$this->returning, $this->conflictColumns, $this->generatedIdColumn, $identity,
+			$this->returning, $this->conflictColumns, $identity,
 		);
 	}
 

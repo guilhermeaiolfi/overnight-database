@@ -47,9 +47,9 @@ final class QueryAndWriteTest extends TestCase
 	{
 		$users = $this->db->table('users');
 
-		$r1 = $users->insert(['email' => 'a@example.com', 'role' => 'admin', 'active' => true, 'tenant_id' => 1])->execute();
-		$r2 = $users->insert(['email' => 'b@example.com', 'role' => 'member', 'active' => false, 'tenant_id' => 1])->execute();
-		$r3 = $users->insert(['email' => 'c@example.com', 'role' => 'member', 'active' => true, 'tenant_id' => 2])->execute();
+		$r1 = $users->insert(['email' => 'a@example.com', 'role' => 'admin', 'active' => true, 'tenant_id' => 1])->returning('id')->execute();
+		$r2 = $users->insert(['email' => 'b@example.com', 'role' => 'member', 'active' => false, 'tenant_id' => 1])->returning('id')->execute();
+		$r3 = $users->insert(['email' => 'c@example.com', 'role' => 'member', 'active' => true, 'tenant_id' => 2])->returning('id')->execute();
 
 		self::assertSame(1, $r1->affectedRows);
 		self::assertSame(1, $r1->generatedId);
@@ -99,7 +99,7 @@ final class QueryAndWriteTest extends TestCase
 		$users = $this->db->table('users');
 		$posts = $this->db->table('posts');
 
-		$u = $users->insert(['name' => 'Ana', 'email' => 'author@example.com', 'role' => 'author', 'active' => true, 'tenant_id' => 1])->execute();
+		$u = $users->insert(['name' => 'Ana', 'email' => 'author@example.com', 'role' => 'author', 'active' => true, 'tenant_id' => 1])->returning('id')->execute();
 		$posts->insert(['user_id' => $u->generatedId, 'name' => 'Post A', 'title' => 'First Post'])->execute();
 
 		$uAlias = $this->db->table('users', 'u');
@@ -164,7 +164,7 @@ final class QueryAndWriteTest extends TestCase
 	public function testSelfLeftJoinWithTableObjectsAndAliases(): void
 	{
 		$employees = $this->db->table('employees');
-		$boss = $employees->insert(['name' => 'Carla', 'manager_id' => null])->execute();
+		$boss = $employees->insert(['name' => 'Carla', 'manager_id' => null])->returning('id')->execute();
 		$employees->insert(['name' => 'Bruno', 'manager_id' => $boss->generatedId])->execute();
 
 		$e = $this->db->table('employees', 'e');

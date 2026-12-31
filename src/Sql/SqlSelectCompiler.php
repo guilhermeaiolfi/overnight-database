@@ -11,6 +11,7 @@ use ON\Database\Query\Expression\ColumnExpr;
 use ON\Database\Query\Expression\ValueExpressionInterface;
 use ON\Database\Query\SelectBuilder;
 use ON\Database\Schema\SchemaNaming;
+use ON\Database\Sql\Dialect\Capability;
 use ON\Database\Sql\Dialect\DialectInterface;
 
 final readonly class SqlSelectCompiler
@@ -133,7 +134,7 @@ final readonly class SqlSelectCompiler
 
 	public function compileForUpdate(SelectBuilder $query): SqlFragment
 	{
-		if (! in_array($this->dialect->family(), [DatabaseFamily::MySQL, DatabaseFamily::MariaDB, DatabaseFamily::PostgreSQL], true)) {
+		if (! $this->dialect->supports(Capability::SelectForUpdate)) {
 			throw new UnsupportedOperationException('This dialect does not support SELECT FOR UPDATE.');
 		}
 		if ($query->getDerivedSource() !== null || $query->getJoins() !== [] || $query->isDistinct()

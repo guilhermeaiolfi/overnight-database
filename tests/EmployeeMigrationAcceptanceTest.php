@@ -118,7 +118,7 @@ final class EmployeeMigrationAcceptanceTest extends TestCase
 		self::assertSame(4, $db->table('acl_resource_action')->select()->count());
 
 		// Verify FK ON DELETE CASCADE
-		$user = $db->table('users')->insert(['name' => 'João'])->execute();
+		$user = $db->table('users')->insert(['name' => 'João'])->returning('id')->execute();
 		$db->table('employee_relationships')->insert([
 			'user_id' => $user->generatedId,
 			'employment_type' => 'clt',

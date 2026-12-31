@@ -301,13 +301,19 @@ final class PdoConnection implements ConnectionInterface
 			$message = sprintf('SQL execution failed: %s [SQL: %s]', $e->getMessage(), $sql);
 			$detail = $e->errorInfo[2] ?? '';
 			if ($this->family === DatabaseFamily::Sqlite && ($e->errorInfo[1] ?? null) === 19
-				&& preg_match('/^UNIQUE constraint failed: ([^.]+)\.(.+)$/D', $detail, $parts)) {
+				&& str_starts_with($detail, 'UNIQUE constraint failed: ')) {
+				if (! preg_match('/^UNIQUE constraint failed: (?!index \x27)([^.]+)\.(.+)$/D', $detail, $parts)) {
+					throw new UniqueConstraintViolation($message, $sql, $params, $e);
+				}
 				$columns = explode(', ' . $parts[1] . '.', $parts[2]);
 
 				throw new UniqueConstraintViolation($message, $sql, $params, $e, $parts[1], $columns);
 			}
 			if ($this->family->isMySqlFamily() && ($e->errorInfo[1] ?? null) === 1062) {
-				preg_match("/ for key '([^'.]+)\\.[^']+'$/D", $detail, $parts);
+				// MariaDB and older MySQL report just the index name, which can itself contain dots.
+				if ($this->family === DatabaseFamily::MySQL && version_compare($this->serverVersion ?? '0', '8.0.19', '>=')) {
+					preg_match("/ for key '([^'.]+)\\.[^']+'$/D", $detail, $parts);
+				}
 
 				throw new UniqueConstraintViolation($message, $sql, $params, $e, $parts[1] ?? null);
 			}

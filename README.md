@@ -281,16 +281,18 @@ Quando o driver recupera a chave gerada por uma sequência nomeada, informe `seq
 
 ### Inserir ou confirmar uma linha existente
 
-Use `executeInsertOrMatch()` para garantir um vínculo sem sobrescrever dados já gravados. O INSERT comum continua estrito. Informe todas as chaves únicas físicas, começando pela primária. As colunas de comparação devem incluir pelo menos uma chave completa.
+Use `executeInsertOrMatch()` para garantir a existência de uma linha sem alterar dados já gravados. Informe somente as colunas físicas de comparação. A combinação deve ser estável, ter valores escalares finitos e não nulos e identificar uma única linha por uma restrição do banco. Os demais valores só se aplicam à inserção.
 
 ```php
-$link = PersistenceCommand::insert('links', ['owner' => 1, 'target' => 2], ['id', 'created_at']);
-$result = $db->executeInsertOrMatch($link, [['id'], ['owner', 'target']], ['owner', 'target'], autoIncrement: true);
+$user = PersistenceCommand::insert('users', ['email' => 'alice@example.org', 'username' => 'bob'], ['id', 'username']);
+$result = $db->executeInsertOrMatch($user, ['email']);
 ```
 
-Uma inserção afeta uma linha. Se a linha já existe e a comparação no banco confirma os valores solicitados, `affectedRows` vale zero e `matchedRows` vale um. Nos dois casos, `rows` contém somente a projeção solicitada. Sem projeção, `rows` fica vazio. Solicite as próprias colunas de comparação se precisar da grafia ou dos tipos armazenados.
+Se o e-mail for de Alice e o nome de usuário pertencer a Bob, a operação retorna os dados de Alice e mantém as duas linhas intactas. Se o e-mail não existir, o erro de duplicidade é propagado. Se várias linhas corresponderem, a operação falha. O INSERT comum continua estrito.
 
-A comparação exige valores escalares finitos e não nulos para todas as chaves, exceto a identidade autoincrementada omitida. Se faltar outra coluna de chave, um INSERT estrito ainda pode gerar o valor padrão, mas qualquer conflito será propagado. Chaves que apontam para linhas diferentes impedem a operação. O contrato exige chaves declaradas e estáveis. Não use esta operação com gatilhos que alteram essas chaves ou geram violações de unicidade em outras tabelas. Alguns drivers não identificam a tabela de origem do erro.
+Uma inserção afeta uma linha. Uma correspondência existente tem `affectedRows` igual a zero e `matchedRows` igual a um. Nos dois casos, `rows` contém somente a projeção solicitada. Sem projeção, `rows` fica vazio. Solicite as próprias colunas de comparação se precisar da grafia ou dos tipos armazenados. Para obter a chave gerada, inclua a coluna na projeção. Sem RETURNING nativo, a leitura usa as colunas de comparação.
+
+Não use esta operação com gatilhos que alteram as colunas de comparação ou geram violações de unicidade em outras tabelas. Alguns drivers não identificam a tabela de origem do erro.
 
 A operação exige transações e savepoints. SQLite pode confirmar uma chave exata sem releitura quando não há projeção. MySQL, MariaDB e PostgreSQL usam leitura com bloqueio. No MariaDB com `innodb_snapshot_isolation` ativo, ou no PostgreSQL com isolamento de snapshot, uma inserção concorrente pode causar erro em vez de uma confirmação. Se a linha sumir ou não estiver visível, o erro é propagado. A operação recusa SQL Server porque o caminho atual não garante o bloqueio necessário.
 

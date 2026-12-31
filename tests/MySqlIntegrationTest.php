@@ -72,6 +72,18 @@ final class MySqlIntegrationTest extends TestCase
 		$this->tablesToCleanup = [];
 	}
 
+	public function testMatchingAcceptsMixedCaseTableAndDottedIndexName(): void
+	{
+		self::assertNotNull($this->db);
+		$db = $this->db;
+		$this->tablesToCleanup[] = 'Links';
+		$name = $this->config->tablePrefix . 'Links';
+		$db->sql("CREATE TABLE $name (id INT AUTO_INCREMENT PRIMARY KEY, code INT NOT NULL, UNIQUE KEY `v1.code` (code)) ENGINE=InnoDB");
+		$command = PersistenceCommand::insert('Links', ['code' => 1], ['id'], generatedIdColumn: 'id');
+		self::assertSame(['id' => 1], $db->executeInsertOrMatch($command, ['code'])->firstRow());
+		self::assertSame(1, $db->executeInsertOrMatch($command, ['code'])->matchedRows);
+	}
+
 	#[TestWith([false])]
 	#[TestWith([true])]
 	public function testMatchingInsertRespectsSnapshotIsolation(bool $snapshot): void
@@ -97,7 +109,7 @@ final class MySqlIntegrationTest extends TestCase
 			$db->transaction(static function () use ($db, $second, $command, $match, $name): void {
 				self::assertSame([], $db->table('links')->select('id')->fetchAll());
 				$second->sql("INSERT INTO $name VALUES (42, 1, 2, 'winner')");
-				$result = $db->executeInsertOrMatch($command, [['id'], $match], $match, autoIncrement: true);
+				$result = $db->executeInsertOrMatch($command, $match);
 				self::assertSame(1, $result->matchedRows);
 				self::assertSame(['id' => 42], $result->firstRow());
 			});

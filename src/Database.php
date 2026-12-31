@@ -109,17 +109,13 @@ final class Database
 	 * Insert one row or match an existing row under database equality. Both paths
 	 * return only the requested projection. A match has zero affected rows and one matched row.
 	 *
-	 * @param list<list<string>> $uniqueKeys All stable physical unique keys, primary first.
-	 * @param list<string> $match Required non-null columns including a complete unique key.
+	 * The match must be stable and unique in storage. Other values are insert-only defaults.
+	 *
+	 * @param list<string> $matchColumns Physical columns to compare on a duplicate.
 	 */
-	public function executeInsertOrMatch(
-		PersistenceCommand $command,
-		array $uniqueKeys,
-		array $match,
-		bool $autoIncrement = false,
-		?string $sequence = null,
-	): WriteResult {
-		return $this->writeExecutor->executeInsertOrMatch($command, $uniqueKeys, $match, $autoIncrement, $sequence);
+	public function executeInsertOrMatch(PersistenceCommand $command, array $matchColumns): WriteResult
+	{
+		return $this->writeExecutor->executeInsertOrMatch($command, $matchColumns);
 	}
 
 	/**

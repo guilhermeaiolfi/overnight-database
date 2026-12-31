@@ -61,7 +61,7 @@ final readonly class ReturningExecutor
 
 		// A failed verification must also undo the write when the caller catches it inside a transaction.
 		return $this->connection->transaction(function () use ($command, $family): WriteResult {
-			if ($family->isMySqlFamily()) {
+			if ($family->is(DatabaseFamily::MySQL, DatabaseFamily::MariaDB)) {
 				return $this->lockedWrite($command);
 			}
 			if ($command->operation !== WriteOperation::UPDATE || ! $this->dialect->supportsUpdateReturning()) {

@@ -129,6 +129,29 @@ final class IndividualInsertTest extends TestCase
 		}
 	}
 
+	#[DataProvider('returningModes')]
+	public function testMatchingProjectsAllColumnsWithoutAssumingAnId(bool $native): void
+	{
+		$db = Database::fromPdo(new PDO('sqlite::memory:'), insertReturning: $native);
+		$db->sql('CREATE TABLE links (owner INT, target INT, PRIMARY KEY (owner, target))');
+		$pair = ['owner' => 1, 'target' => 2];
+		$command = PersistenceCommand::insert('links', $pair, ['*']);
+		foreach ([1, 0] as $affected) {
+			$result = $db->executeInsertOrMatch($command, array_keys($pair));
+			self::assertSame($affected, $result->affectedRows);
+			self::assertSame([$pair], $result->rows);
+		}
+	}
+
+	public function testMatchingReadsBackByCodeWhenIdIsOnlyUniqueWithinATenant(): void
+	{
+		$db = Database::sqliteMemory();
+		$db->sql('CREATE TABLE docs (tenant INT, id INT DEFAULT 7, code TEXT UNIQUE, PRIMARY KEY (tenant, id))');
+		$db->sql("INSERT INTO docs VALUES (1, 7, 'old')");
+		$command = PersistenceCommand::insert('docs', ['tenant' => 2, 'code' => 'new'], ['id', 'tenant']);
+		self::assertSame(['id' => 7, 'tenant' => 2], $db->executeInsertOrMatch($command, ['code'])->firstRow());
+	}
+
 	public function testOmittedDefaultDoesNotChangeTheRequestedMatch(): void
 	{
 		$db = Database::sqliteMemory();

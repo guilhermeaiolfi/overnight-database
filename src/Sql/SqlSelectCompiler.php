@@ -133,7 +133,7 @@ final readonly class SqlSelectCompiler
 
 	public function compileForUpdate(SelectBuilder $query): SqlFragment
 	{
-		if (! in_array($this->dialect->family(), [DatabaseFamily::MySQL, DatabaseFamily::MariaDB, DatabaseFamily::PostgreSQL], true)) {
+		if (! $this->dialect->family()->is(DatabaseFamily::MySQL, DatabaseFamily::MariaDB, DatabaseFamily::PostgreSQL)) {
 			throw new UnsupportedOperationException('This dialect does not support SELECT FOR UPDATE.');
 		}
 		if ($query->getDerivedSource() !== null || $query->getJoins() !== [] || $query->isDistinct()

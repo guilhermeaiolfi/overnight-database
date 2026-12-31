@@ -47,7 +47,7 @@ final readonly class WriteIdentityResolver
 				$indexes = $this->connection->fetchAll("PRAGMA {$prefix}index_list({$target})");
 				$auto = ! in_array('pk', array_column($indexes, 'origin'), true);
 			}
-		} elseif ($family->isMySqlFamily()) {
+		} elseif ($family->is(DatabaseFamily::MySQL, DatabaseFamily::MariaDB)) {
 			$rows = $this->connection->fetchAll(
 				"SELECT c.COLUMN_NAME AS key_name, c.EXTRA AS extra, t.ENGINE AS engine
 				 FROM information_schema.KEY_COLUMN_USAGE k

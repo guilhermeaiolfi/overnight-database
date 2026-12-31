@@ -56,19 +56,19 @@ final readonly class SqlWriteExecutor
 		if ($command->operation !== WriteOperation::INSERT || $command->conflictColumns !== null) {
 			throw new InvalidArgumentException('Matching requires a strict INSERT command.');
 		}
-		$keys = [(new WriteIdentity($matchColumns))->columns];
-		$required = $this->findInsertKey($keys, $command->values);
+		$identity = new WriteIdentity($matchColumns);
+		$required = $this->findInsertKey([$identity->columns], $command->values);
 		if ($required === []) {
 			throw new InvalidArgumentException('Match columns require non-null finite scalar values.');
 		}
 		$family = $this->dialect->family();
-		if (! $family->isMySqlFamily() && $family !== DatabaseFamily::Sqlite && $family !== DatabaseFamily::PostgreSQL) {
+		if (! $family->is(DatabaseFamily::Sqlite, DatabaseFamily::PostgreSQL, DatabaseFamily::MySQL, DatabaseFamily::MariaDB)) {
 			throw new UnsupportedOperationException('Insert matching requires transactional conflict detection and locking reads.');
 		}
 		// A failed strict insert must roll back to its savepoint before a locking read.
-		$operation = function () use ($command, $keys, $required): WriteResult {
+		$operation = function () use ($command, $identity, $required): WriteResult {
 			try {
-				$insert = fn () => $this->insertReturning($command, $keys, false, null);
+				$insert = fn () => $this->insertReturning($command, [$identity->columns], false, null, $identity);
 				// A projected insert already wraps its write and readback in a savepoint.
 				$write = $command->returning === [] ? $this->connection->transaction($insert) : $insert();
 			} catch (UniqueConstraintViolation $error) {
@@ -144,7 +144,7 @@ final readonly class SqlWriteExecutor
 		// SQL Server rejects OUTPUT without INTO on tables with enabled INSERT triggers.
 		$native = $this->dialect->supportsInsertReturning()
 			&& (! $this->dialect->usesOutputClause() || ($knownKey === [] && ! ($autoIncrement && $identityColumn !== null)));
-		if (! $native && $metadata?->autoIncrement && $this->dialect->family()->isMySqlFamily()
+		if (! $native && $metadata?->autoIncrement && $this->dialect->family()->is(DatabaseFamily::MySQL, DatabaseFamily::MariaDB)
 			&& $knownKey !== [] && reset($knownKey) == 0
 		) {
 			// NO_AUTO_VALUE_ON_ZERO changes whether zero is literal or generates another id.
@@ -192,7 +192,7 @@ final readonly class SqlWriteExecutor
 			if ($this->dialect->family() !== DatabaseFamily::SqlServer) {
 				$select->limit(2);
 			}
-			$rows = $this->dialect->family()->isMySqlFamily() ? $select->fetchAllForUpdate() : $select->fetchAll();
+			$rows = $this->dialect->family()->is(DatabaseFamily::MySQL, DatabaseFamily::MariaDB) ? $select->fetchAllForUpdate() : $select->fetchAll();
 			if (count($rows) !== 1) {
 				throw new UnsafeWriteException('INSERT RETURNING could not re-read exactly one row by its unique key.');
 			}
@@ -297,7 +297,7 @@ final readonly class SqlWriteExecutor
 		}
 
 		$guard = $this->combineWithKey($command->conditions, $keyConditions);
-		$mysql = $family->isMySqlFamily();
+		$mysql = $family->is(DatabaseFamily::MySQL, DatabaseFamily::MariaDB);
 		$readBeforeUpdate = $mysql && ! ($this->connection instanceof PdoConnection && $this->connection->updateReportsMatchedRows());
 		if ($readBeforeUpdate) {
 			$this->validateRepeatableFilters($command);
@@ -342,7 +342,7 @@ final readonly class SqlWriteExecutor
 		$family = $this->dialect->family();
 		$native = $this->dialect->supportsDeleteReturning();
 		if (! $native) {
-			if (! $family->isMySqlFamily() && $family !== DatabaseFamily::PostgreSQL) {
+			if (! $family->is(DatabaseFamily::MySQL, DatabaseFamily::MariaDB, DatabaseFamily::PostgreSQL)) {
 				throw new UnsupportedOperationException('DELETE by key requires DELETE RETURNING or SELECT FOR UPDATE.');
 			}
 			$this->validateRepeatableFilters($command);

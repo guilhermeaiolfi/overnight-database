@@ -33,8 +33,15 @@ enum DatabaseFamily: string
 		};
 	}
 
+	/** Match exact engines. MariaDB and MySQL are distinct cases. */
+	public function is(self $family, self ...$others): bool
+	{
+		return $this === $family || in_array($this, $others, true);
+	}
+
+	/** @deprecated Use is(self::MySQL, self::MariaDB). */
 	public function isMySqlFamily(): bool
 	{
-		return $this === self::MySQL || $this === self::MariaDB;
+		return $this->is(self::MySQL, self::MariaDB);
 	}
 }

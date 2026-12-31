@@ -84,7 +84,15 @@ final readonly class SqlWriteExecutor
 				if ($autoIncrement && $columns === [$command->generatedIdColumn] && ! isset($command->values[$columns[0]])) {
 					continue;
 				}
-				throw new InvalidArgumentException('All unique keys must be known for insert matching except an auto-increment identity.');
+				if (array_diff($columns, array_keys($command->values)) !== []) {
+					// A database default can generate a new key, but cannot prove
+					// that an existing row is the sole conflicting identity.
+					$keys = [];
+
+					break;
+				}
+
+				throw new InvalidArgumentException('Unique keys for insert matching require non-null finite scalar values.');
 			}
 			$keys[] = $key;
 		}
@@ -96,6 +104,10 @@ final readonly class SqlWriteExecutor
 				// A projected insert already wraps its write and readback in a savepoint.
 				$write = $command->returning === [] ? $this->connection->transaction($insert) : $insert();
 			} catch (UniqueConstraintViolation $error) {
+				if ($keys === []) {
+					throw $error;
+				}
+
 				return $this->existingInsert($command, $keys, $required, $error);
 			}
 			if ($write->affectedRows !== 1) {

@@ -96,7 +96,19 @@ final class IndividualInsertTest extends TestCase
 		}
 	}
 
-	#[TestWith(['default'])]
+	public function testOmittedDefaultCanInsertButCannotDisambiguateTwoExistingRows(): void
+	{
+		$db = Database::sqliteMemory();
+		$db->sql("CREATE TABLE docs (tenant INTEGER, id INTEGER DEFAULT 7, code TEXT UNIQUE, PRIMARY KEY(tenant, id))");
+		$command = PersistenceCommand::insert('docs', ['tenant' => 1, 'code' => 'a'], ['id']);
+		$keys = [['tenant', 'id'], ['code']];
+		self::assertSame(['id' => 7], $db->executeInsertOrMatch($command, $keys, ['code'])->firstRow());
+		$db->sql("UPDATE docs SET code = 'b'");
+		$db->sql("INSERT INTO docs VALUES (2, 8, 'a')");
+		$this->expectException(UniqueConstraintViolation::class);
+		$db->executeInsertOrMatch($command, $keys, ['code']);
+	}
+
 	#[TestWith(['expression'])]
 	#[TestWith(['null'])]
 	#[TestWith(['infinite'])]

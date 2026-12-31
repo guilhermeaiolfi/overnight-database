@@ -224,7 +224,7 @@ O builder e `Database::execute()` usam a mesma execução. O DELETE devolve os v
 
 Sem projeção, a escrita segue em uma instrução, sem ler o esquema nem abrir transação ou savepoint. `toSql()` continua compilando apenas SQL nativo e pode recusar uma projeção que `execute()` consegue atender em várias instruções.
 
-Quando precisa de uma chave, a biblioteca consulta a chave primária da tabela, respeitando o prefixo e o esquema. Se o mapeamento já conhece uma chave única, forneça os metadados no comando para evitar essa consulta. Exemplo com chave composta:
+Quando precisa de uma chave, a biblioteca consulta a chave primária da tabela, respeitando o prefixo e o esquema. Em UPDATE e DELETE, se o mapeamento já conhece uma chave única, forneça os metadados no comando para evitar essa consulta. Exemplo com chave composta:
 
 ```php
 use ON\Database\Query\Write\WriteIdentity;
@@ -233,10 +233,10 @@ $command = $command->withIdentity(new WriteIdentity(['tenant_id', 'number']));
 $result = $db->execute($command);
 ```
 
-Use `new WriteIdentity(['id'], autoIncrement: true)` se `lastInsertId()` identifica a chave simples gerada. A declaração garante uma tabela transacional e uma chave única, não nula e estável, inclusive em gatilhos. Os componentes devem ser inteiros ou strings em formato de armazenamento. Não reutilize identidades nem altere o esquema durante a operação. A biblioteca recusa atribuições à chave no UPDATE e reverte a escrita se a releitura não confirmar todas as identidades. Uma troca de registros que reutilize as mesmas chaves não é detectável. Tabelas temporárias que ocultam tabelas permanentes exigem metadados explícitos.
+A declaração garante uma tabela transacional e uma chave única, não nula e estável, inclusive em gatilhos. Os componentes devem ser inteiros ou strings em formato de armazenamento. Não reutilize identidades nem altere o esquema durante a operação. A biblioteca recusa atribuições à chave no UPDATE e reverte a escrita se a releitura não confirmar todas as identidades. Uma troca de registros que reutilize as mesmas chaves não é detectável. Tabelas temporárias que ocultam tabelas permanentes exigem metadados explícitos.
 
 - DELETE usa `RETURNING` ou `OUTPUT DELETED` quando disponível, sem descobrir chaves. O fallback captura os valores sob bloqueio e exige que a contagem removida coincida com a seleção.
-- INSERT aceita uma linha ou `insertDefaults()`. Captura a chave pelo retorno nativo, por valores fornecidos ou por uma identidade gerada confiável. Não infere intervalos de IDs. Para chaves compostas geradas sem retorno nativo, forneça outra chave única conhecida.
+- INSERT aceita uma linha ou `insertDefaults()`. Captura a chave pelo retorno nativo, por valores fornecidos ou por uma identidade gerada confiável. Não infere intervalos de IDs. Para chaves compostas geradas sem retorno nativo, a linha precisa conter os valores de outra chave única da tabela.
 - UPDATE obtém as chaves pelo retorno nativo no SQLite ≥ 3.35, PostgreSQL e SQL Server. O SQL Server restringe `OUTPUT` em tabelas com gatilhos habilitados. SQLite antigo sem retorno de UPDATE ou DELETE não oferece o bloqueio exigido pelo fallback.
 - No MySQL e MariaDB, UPDATE usa `SELECT ... FOR UPDATE` mesmo quando o dialeto aceita a sintaxe mas omite correspondências inalteradas. O DELETE sem retorno nativo usa o mesmo bloqueio. Exige InnoDB, filtros repetíveis sobre a própria linha e atribuições simples ou expressões determinísticas aceitas pelo validador. SQL livre, subconsultas e filtros externos são recusados. Os filtros originais e as chaves bloqueadas limitam a escrita, inclusive em READ COMMITTED. A releitura do UPDATE usa bloqueio e as chaves, pois o filtro inicial pode ter mudado.
 - `matchedRows` conta as linhas confirmadas em UPDATE e DELETE com projeção. `affectedRows` preserva a contagem do driver, inclusive com `FOUND_ROWS`. Um UPDATE sem mudança pode ter `affectedRows = 0` e ainda devolver linhas.
@@ -248,50 +248,33 @@ Para exigir que todas as linhas ainda satisfaçam um filtro após o UPDATE, use 
 
 Se alguma linha ficar fora do filtro final, a operação reverte o UPDATE e lança `ReadbackConditionException`. Só nesse caso é feita uma consulta adicional das chaves ausentes para distinguir a perda de visibilidade de uma mudança de identidade. Uma chave que desapareceu continua causando `UnsafeWriteException`. Nenhum resultado parcial é publicado.
 
-Quando um INSERT usa `RETURNING`, `WriteResult::$generatedId` vem da coluna de identidade retornada, que por padrão é `id`. Se `returning()` omitir essa coluna, `generatedId` será `null` mesmo que o executor precise de `lastInsertId()` internamente para reler a linha. Para uma chave com outro nome físico, informe `generatedIdColumn` ao criar o comando.
+### Inserir uma linha
+
+`Database::insert($command)`, `Database::execute($command)` e o builder usam o mesmo caminho. Informe a projeção em `returning`, inclusive a chave quando precisar dela.
 
 ```php
 use ON\Database\Query\Write\PersistenceCommand;
 
-$result = $db->execute(PersistenceCommand::insert(
-    'notes',
-    ['title' => 'Rascunho'],
-    returning: ['note_key'],
-    generatedIdColumn: 'note_key',
-));
+$insert = PersistenceCommand::insert('notes', ['title' => 'draft'], returning: ['note_key', 'stamp']);
+$result = $db->insert($insert);
+$row = $result->firstRow();
 ```
 
-`insertDefaults()` aceita o mesmo argumento. Em um INSERT sem `RETURNING`, o executor consulta `lastInsertId()` após uma escrita bem-sucedida. Passe `generatedIdColumn: null` para dispensar essa busca quando não houver projeção.
+Sem projeção, a operação executa apenas o INSERT. Não consulta o esquema nem `lastInsertId()`. O resultado tem `rows` vazio e `generatedId` nulo. Com projeção, `generatedId` contém a chave primária simples gerada quando ela foi solicitada e é uma string ou um inteiro. Use `firstRow()` para obter os componentes de chaves compostas.
 
-### INSERT individual e retorno do estado final
+A biblioteca descobre a chave primária física da tabela. Usa o retorno nativo ou, para uma identidade automática confirmada pelo esquema, `lastInsertId()`. Se a chave primária não estiver disponível, procura um índice único completo com valores escalares não nulos na linha enviada. Índices parciais e expressões não servem para essa busca. Não é necessário informar chaves, opções de geração ou sequências. O SQLite aceita a chave gerada zero. MySQL e MariaDB recusam zero ambíguo.
 
-Use `Database::executeInsert($command, $uniqueKeys, $autoIncrement, $sequence)` com `PersistenceCommand::insert()` ou `insertDefaults()`. Informe as chaves únicas declaradas como listas de nomes físicos, com a chave primária primeiro. Os valores de chave fornecidos devem ser escalares já convertidos para os tipos de armazenamento. A chave escolhida para a releitura deve identificar a linha durante toda a operação, inclusive após os gatilhos.
+As chaves usadas na releitura precisam permanecer estáveis até o fim da operação. A releitura confirma os valores após gatilhos imediatos. Sem chave confiável, ou se a releitura não identificar exatamente uma linha, a operação falha. Use tabelas transacionais. Não oculte tabelas permanentes com tabelas temporárias de mesmo nome.
 
-```php
-$insert = PersistenceCommand::insert(
-    'notes',
-    ['slug' => 'rascunho'],
-    returning: ['note_key', 'db_stamp'],
-    generatedIdColumn: 'note_key',
-);
-$created = $db->executeInsert($insert, [['note_key'], ['slug']], autoIncrement: true);
-```
-
-Inclua em `returning` todas as colunas físicas necessárias, inclusive a chave primária a recuperar. `'*'` devolve a linha completa. Passe `generatedIdColumn: null` se a chave foi informada ou se ela é composta. Use `autoIncrement: true` somente quando `lastInsertId()` identifica a chave primária simples gerada por esse INSERT no driver em uso.
-
-Quando o driver recupera a chave gerada por uma sequência nomeada, informe `sequence: 'notes_id_seq'`. No fallback, a sequência habilita `lastInsertId($sequence)` mesmo com `autoIncrement: false`. O SQLite aceita o retorno `'0'` como a chave inteira `0`. MySQL e MariaDB descartam `'0'` como ausência de identidade gerada.
-
-- Uma projeção vazia executa somente o INSERT e devolve a contagem de linhas. Quando a projeção pede apenas a identidade gerada, o retorno nativo ou `lastInsertId()` pode dispensar o SELECT. Uma chave textual gerada por padrão ou gatilho pode ser obtida pelo retorno nativo ou pela releitura com outra chave única conhecida.
-- Havendo outros campos na projeção, a releitura por chave obtém os valores após os gatilhos imediatos, inclusive no SQLite com `RETURNING`. MySQL e MariaDB usam uma releitura `FOR UPDATE`. O SQL Server pode usar a chave fornecida ou `lastInsertId()` para evitar `OUTPUT` quando o banco restringe seu uso com gatilhos.
-- Um conflito ignorado pelo dialeto devolve zero linhas afetadas, `rows` vazio e `generatedId = null`. Se faltar uma chave confiável para o fallback, a operação é recusada assim que isso puder ser verificado. Se a releitura encontrar zero ou várias linhas, a escrita é revertida em tabelas transacionais. Operações com retorno usam transação própria ou savepoint em uma transação ativa.
+Cada `Database` guarda os metadados consultados por tabela. Alterações pelo construtor de esquema e chamadas a `Database::sql()` invalidam o cache. Depois de mudar o esquema ou o namespace por outra via, chame `$db->clearSchemaCache()` antes da próxima escrita.
 
 ### Inserir ou confirmar uma linha existente
 
-Use `executeInsertOrMatch()` para garantir a existência de uma linha sem alterar dados já gravados. Informe somente as colunas físicas de comparação. A combinação deve ser estável, ter valores escalares finitos e não nulos e identificar uma única linha por uma restrição do banco. Os demais valores só se aplicam à inserção.
+Use `insertOrMatch()` para garantir a existência de uma linha sem alterar dados já gravados. Informe somente as colunas físicas de comparação. A combinação deve ser estável, ter valores escalares finitos e não nulos e identificar uma única linha por uma restrição do banco. Os demais valores só se aplicam à inserção.
 
 ```php
 $user = PersistenceCommand::insert('users', ['email' => 'alice@example.org', 'username' => 'bob'], ['id', 'username']);
-$result = $db->executeInsertOrMatch($user, ['email']);
+$result = $db->insertOrMatch($user, ['email']);
 ```
 
 Se o e-mail for de Alice e o nome de usuário pertencer a Bob, a operação retorna os dados de Alice e mantém as duas linhas intactas. Se o e-mail não existir, o erro de duplicidade é propagado. Se várias linhas corresponderem, a operação falha. O INSERT comum continua estrito.

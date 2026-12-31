@@ -27,4 +27,22 @@ final readonly class WriteIdentity
 		}
 		$this->columns = $columns;
 	}
+
+	/**
+	 * @param array<string, mixed> $values
+	 * @return non-empty-array<string, scalar>|null
+	 */
+	public function getValues(array $values): ?array
+	{
+		$key = [];
+		foreach ($this->columns as $column) {
+			$value = $values[$column] ?? null;
+			if (! is_scalar($value) || (is_float($value) && ! is_finite($value))) {
+				return null;
+			}
+			$key[$column] = $value;
+		}
+
+		return $key;
+	}
 }

@@ -25,7 +25,7 @@ final class PortableReturningTest extends TestCase
 		}
 		$connection->expects(self::exactly(2))->method('execute')->willReturn(1);
 		$db = new Database($connection);
-		$insert = PersistenceCommand::insert('images', ['id' => 1], generatedIdColumn: null);
+		$insert = PersistenceCommand::insert('images', ['id' => 1]);
 		self::assertNull($db->execute($insert)->matchedRows);
 		self::assertSame([], $db->table('images')->where('id', 1)->delete()->execute()->rows);
 	}

@@ -76,7 +76,7 @@ final class Database
 
 	public function schema(): SchemaBuilder
 	{
-		return $this->schema ??= new SchemaBuilder($this->connection, $this->dialect);
+		return $this->schema ??= new SchemaBuilder($this->connection, $this->dialect, onChange: $this->writeExecutor->clearSchemaCache(...));
 	}
 
 	public function writeExecutor(): SqlWriteExecutor
@@ -89,20 +89,9 @@ final class Database
 		return $command->executeOn($this);
 	}
 
-	/**
-	 * Inserts one row and returns the requested physical columns.
-	 *
-	 * @param list<list<string>> $uniqueKeys Declared, stable physical keys, primary key first.
-	 * @param bool $autoIncrement Whether lastInsertId() identifies a missing primary key.
-	 * @param ?string $sequence Named sequence for lastInsertId() when using the fallback.
-	 */
-	public function executeInsert(
-		PersistenceCommand $command,
-		array $uniqueKeys,
-		bool $autoIncrement = false,
-		?string $sequence = null,
-	): WriteResult {
-		return $this->writeExecutor->executeInsert($command, $uniqueKeys, $autoIncrement, $sequence);
+	public function insert(PersistenceCommand $command): WriteResult
+	{
+		return $this->writeExecutor->insert($command);
 	}
 
 	/**
@@ -113,9 +102,9 @@ final class Database
 	 *
 	 * @param list<string> $matchColumns Physical columns to compare on a duplicate.
 	 */
-	public function executeInsertOrMatch(PersistenceCommand $command, array $matchColumns): WriteResult
+	public function insertOrMatch(PersistenceCommand $command, array $matchColumns): WriteResult
 	{
-		return $this->writeExecutor->executeInsertOrMatch($command, $matchColumns);
+		return $this->writeExecutor->insertOrMatch($command, $matchColumns);
 	}
 
 	/**
@@ -143,6 +132,12 @@ final class Database
 		return $this->writeExecutor->executeDeleteByKey($command, $key);
 	}
 
+	/** Call after schema changes made through another connection or outside this facade. */
+	public function clearSchemaCache(): void
+	{
+		$this->writeExecutor->clearSchemaCache();
+	}
+
 	/**
 	 * Parameterized SQL execution escape hatch.
 	 *
@@ -150,6 +145,9 @@ final class Database
 	 */
 	public function sql(string $sql, array $params = []): int
 	{
+		// Raw SQL can change the schema or the active namespace.
+		$this->clearSchemaCache();
+
 		return $this->connection->execute($sql, $params);
 	}
 

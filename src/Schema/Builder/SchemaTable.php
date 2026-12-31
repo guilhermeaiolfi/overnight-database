@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace ON\Database\Schema\Builder;
 
+use Closure;
 use InvalidArgumentException;
 use ON\Database\ConnectionInterface;
 use ON\Database\DatabaseFamily;
@@ -31,6 +32,7 @@ final readonly class SchemaTable
 		private DdlCompilerInterface $compiler,
 		private SchemaIntrospectorInterface $introspector,
 		private string $name,
+		private ?Closure $onChange = null,
 	) {
 		if (trim($name) === '') {
 			throw new InvalidArgumentException('Table name cannot be empty.');
@@ -179,6 +181,7 @@ final readonly class SchemaTable
 			);
 		}
 
+		$this->onChange?->__invoke();
 		foreach ($plan->statements as $statement) {
 			$this->connection->execute($statement->sql);
 		}

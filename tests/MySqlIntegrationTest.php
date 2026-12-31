@@ -21,6 +21,7 @@ use ON\Database\Schema\ForeignKeyAction;
 use PDO;
 use PDOException;
 use PDOStatement;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
 
@@ -71,23 +72,46 @@ final class MySqlIntegrationTest extends TestCase
 		$this->tablesToCleanup = [];
 	}
 
-	public function testMatchingInsertSeesConcurrentCommitAfterSnapshotRead(): void
+	#[TestWith([false])]
+	#[TestWith([true])]
+	public function testMatchingInsertRespectsSnapshotIsolation(bool $snapshot): void
 	{
 		self::assertNotNull($this->db);
 		$db = $this->db;
+		if ($snapshot) {
+			if (! self::hasInnoDbSnapshotIsolation($db)) {
+				self::markTestSkipped('Requires MariaDB with innodb_snapshot_isolation.');
+			}
+			$db->sql('SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+			$db->sql('SET SESSION innodb_snapshot_isolation = ON');
+		} else {
+			self::allowCurrentLockingReadsAfterSnapshot($db);
+		}
 		$this->tablesToCleanup[] = 'links';
 		$name = $this->config->tablePrefix . 'links';
 		$db->sql("CREATE TABLE $name (id INT AUTO_INCREMENT PRIMARY KEY, owner_id INT, target_id INT, note VARCHAR(20), UNIQUE(owner_id, target_id)) ENGINE=InnoDB");
 		$second = Database::connect($this->config);
 		$match = ['owner_id', 'target_id'];
 		$command = PersistenceCommand::insert('links', ['owner_id' => 1, 'target_id' => 2, 'note' => 'proposal'], ['id']);
-		$db->transaction(static function () use ($db, $second, $command, $match, $name): void {
-			self::assertSame([], $db->table('links')->select('id')->fetchAll());
-			$second->sql("INSERT INTO $name VALUES (42, 1, 2, 'winner')");
-			$result = $db->executeInsert($command, [['id'], $match], autoIncrement: true, match: $match);
-			self::assertTrue($result->recovered);
-			self::assertSame(['owner_id' => 1, 'target_id' => 2, 'id' => 42], $result->firstRow());
-		});
+		try {
+			$db->transaction(static function () use ($db, $second, $command, $match, $name): void {
+				self::assertSame([], $db->table('links')->select('id')->fetchAll());
+				$second->sql("INSERT INTO $name VALUES (42, 1, 2, 'winner')");
+				$result = $db->executeInsertOrMatch($command, [['id'], $match], $match, autoIncrement: true);
+				self::assertSame(1, $result->matchedRows);
+				self::assertSame(['id' => 42], $result->firstRow());
+			});
+				self::assertFalse($snapshot);
+		} catch (QueryExecutionException|TransactionException $error) {
+			if (! $snapshot) {
+				throw $error;
+			}
+			$failure = $error instanceof TransactionException ? $error->getPrevious() : $error;
+			self::assertInstanceOf(QueryExecutionException::class, $failure);
+			$driver = $failure->getPrevious();
+			self::assertInstanceOf(PDOException::class, $driver);
+			self::assertSame(1020, $driver->errorInfo[1] ?? null);
+		}
 		self::assertSame([['note' => 'winner']], $db->table('links')->select('note')->fetchAll());
 	}
 

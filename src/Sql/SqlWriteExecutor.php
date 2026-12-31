@@ -7,7 +7,7 @@ namespace ON\Database\Sql;
 use InvalidArgumentException;
 use ON\Database\ConnectionInterface;
 use ON\Database\DatabaseFamily;
-use ON\Database\Exception\QueryExecutionException;
+use ON\Database\Exception\UniqueConstraintViolation;
 use ON\Database\Exception\UnsafeWriteException;
 use ON\Database\Exception\UnsupportedOperationException;
 use ON\Database\Pdo\PdoConnection;
@@ -23,7 +23,6 @@ use ON\Database\Query\Write\WriteResult;
 use ON\Database\Schema\SchemaNaming;
 use ON\Database\Sql\Dialect\DialectFactory;
 use ON\Database\Sql\Dialect\DialectInterface;
-use PDOException;
 
 /**
  * Single concrete write executor for INSERT, UPDATE, and DELETE commands.
@@ -41,97 +40,120 @@ final readonly class SqlWriteExecutor
 		$this->compiler = new SqlWriteCompiler($this->dialect, $connection->tablePrefix());
 	}
 
-	/**
-	 * @param list<list<string>> $uniqueKeys
-	 * @param list<string> $match
-	 */
+	/** @param list<list<string>> $uniqueKeys */
 	public function executeInsert(
 		PersistenceCommand $command,
 		array $uniqueKeys,
 		bool $autoIncrement = false,
 		?string $sequence = null,
-		array $match = [],
 	): WriteResult {
-		if ($match === []) {
-			return $this->insertReturning($command, $uniqueKeys, $autoIncrement, $sequence);
-		}
-		$required = array_intersect_key($command->values, array_flip($match));
-		if ($command->conflictColumns !== null || count($required) !== count($match)
-			|| count(array_filter($required, 'is_scalar')) !== count($required)
-			|| $this->findInsertKey($uniqueKeys, $required) === []) {
-			throw new InvalidArgumentException('Insert matching requires a complete unique key and non-null scalar values.');
-		}
+		return $this->insertReturning($command, $uniqueKeys, $autoIncrement, $sequence);
+	}
 
-		// Attempt the strict write first. Roll back just that statement before reading
-		// a concurrent winner, including on PostgreSQL where a violation aborts the scope.
-		return $this->connection->transaction(function () use ($command, $uniqueKeys, $autoIncrement, $sequence, $required): WriteResult {
-			try {
-				$write = $this->connection->transaction(fn () => $this->insertReturning($command, $uniqueKeys, $autoIncrement, $sequence));
-			} catch (QueryExecutionException $error) {
-				$cause = $error->getPrevious();
-				$family = $this->dialect->family();
-				$duplicate = $cause instanceof PDOException && match ($family) {
-					DatabaseFamily::Sqlite => str_contains($cause->getMessage(), 'UNIQUE constraint failed:'),
-					DatabaseFamily::PostgreSQL => $cause->getCode() === '23505',
-					DatabaseFamily::MySQL, DatabaseFamily::MariaDB => ($cause->errorInfo[1] ?? null) === 1062,
-					DatabaseFamily::SqlServer => in_array($cause->errorInfo[1] ?? null, [2601, 2627], true),
-					default => false,
-				};
-				if (! $duplicate) {
-					throw $error;
+	/**
+	 * @param list<list<string>> $uniqueKeys
+	 * @param list<string> $match
+	 */
+	public function executeInsertOrMatch(
+		PersistenceCommand $command,
+		array $uniqueKeys,
+		array $match,
+		bool $autoIncrement = false,
+		?string $sequence = null,
+	): WriteResult {
+		if ($command->operation !== WriteOperation::INSERT || $command->conflictColumns !== null) {
+			throw new InvalidArgumentException('Matching requires a strict INSERT command.');
+		}
+		foreach ([...$uniqueKeys, $match] as $columns) {
+			if ($columns === [] || count(array_unique($columns)) !== count($columns) || in_array('', array_map('trim', $columns), true)) {
+				throw new InvalidArgumentException('Matching requires distinct physical column names in each key.');
+			}
+		}
+		$required = $this->findInsertKey([$match], $command->values);
+		if ($this->findInsertKey($uniqueKeys, $required) === []) {
+			throw new InvalidArgumentException('Insert matching requires a complete unique key and non-null finite scalar values.');
+		}
+		$family = $this->dialect->family();
+		if (! $family->isMySqlFamily() && $family !== DatabaseFamily::Sqlite && $family !== DatabaseFamily::PostgreSQL) {
+			throw new UnsupportedOperationException('Insert matching requires transactional conflict detection and locking reads.');
+		}
+		$keys = [];
+		foreach ($uniqueKeys as $columns) {
+			$key = $this->findInsertKey([$columns], $command->values);
+			if ($key === []) {
+				if ($autoIncrement && $columns === [$command->generatedIdColumn] && ! isset($command->values[$columns[0]])) {
+					continue;
 				}
+				throw new InvalidArgumentException('All unique keys must be known for insert matching except an auto-increment identity.');
+			}
+			$keys[] = $key;
+		}
 
-				return $this->existingInsert($command, $uniqueKeys, $required, $error);
+		// A failed strict insert must roll back to its savepoint before a locking read.
+		$operation = function () use ($command, $uniqueKeys, $autoIncrement, $sequence, $required, $keys): WriteResult {
+			try {
+				$insert = fn () => $this->insertReturning($command, $uniqueKeys, $autoIncrement, $sequence);
+				// A projected insert already wraps its write and readback in a savepoint.
+				$write = $command->returning === [] ? $this->connection->transaction($insert) : $insert();
+			} catch (UniqueConstraintViolation $error) {
+				return $this->existingInsert($command, $keys, $required, $error);
 			}
 			if ($write->affectedRows !== 1) {
 				throw new UnsafeWriteException('The INSERT did not establish a row.');
 			}
 
 			return $write;
-		});
+		};
+
+		return $this->connection->isInTransaction() === true ? $operation() : $this->connection->transaction($operation);
 	}
 
 	/**
-	 * @param list<list<string>> $uniqueKeys
+	 * @param list<array<string, scalar>> $keys
 	 * @param array<string, scalar> $required
 	 */
-	private function existingInsert(PersistenceCommand $command, array $uniqueKeys, array $required, QueryExecutionException $error): WriteResult
+	private function existingInsert(PersistenceCommand $command, array $keys, array $required, UniqueConstraintViolation $error): WriteResult
 	{
-		$family = $this->dialect->family();
-		// SQLite keeps the write lock. Its diagnostic names the exact conflicting
-		// columns, so an integral membership key needs no extra read.
-		if ($family === DatabaseFamily::Sqlite && $command->returning === [] && count($uniqueKeys) === 1
-			&& count($uniqueKeys[0]) === count($required) && count(array_filter($required, 'is_int')) === count($required)) {
-			$table = SchemaNaming::tableName(SchemaNaming::qualifyTable($command->table, $this->connection->tablePrefix()));
-			$columns = array_map(static fn (string $name): string => $table . '.' . $name, $uniqueKeys[0]);
-			if (str_ends_with($error->getPrevious()?->getMessage() ?? '', 'UNIQUE constraint failed: ' . implode(', ', $columns))) {
-				return new WriteResult(0, rows: [$required], matchedRows: 1, recovered: true);
-			}
+		$table = SchemaNaming::tableName(SchemaNaming::qualifyTable($command->table, $this->connection->tablePrefix()));
+		if ($error->table !== null && $error->table !== $table) {
+			throw $error;
+		}
+		if ($error->columns !== [] && ! in_array($error->columns, array_map('array_keys', $keys), true)) {
+			throw $error;
+		}
+		$lock = $this->dialect->family() !== DatabaseFamily::Sqlite;
+		// SQLite names the exact constraint and keeps the write lock. This only
+		// establishes existence. A requested projection always reads stored values.
+		if (! $lock && $command->returning === [] && count($keys) === 1
+			&& $error->table === $table && $error->columns === array_keys($keys[0]) && count($keys[0]) === count($required)) {
+			return new WriteResult(0, matchedRows: 1);
 		}
 
-		$keys = [];
-		foreach ($uniqueKeys as $columns) {
-			$key = $this->findInsertKey([$columns], $command->values);
-			if ($key !== []) {
-				$keys[] = Expr::and(...$this->keyConditions($command->table, $key)->getAll());
-			}
-		}
-		$columns = in_array('*', $command->returning, true) ? ['*'] : array_values(array_unique([...array_keys($required), ...$command->returning]));
-		$query = new SelectBuilder($this->connection, $this->dialect, $command->table, columns: $columns);
-		$lock = $family->isMySqlFamily() || $family === DatabaseFamily::PostgreSQL;
+		$probeColumns = [array_key_first($required) ?? throw new InvalidArgumentException('Missing match key.')];
 		if (count($keys) > 1) {
-			$probe = $query->copy()->where(Expr::or(...$keys));
-			if (count($lock ? $probe->fetchAllForUpdate() : $probe->fetchAll()) > 1) {
+			$conditions = array_map(fn (array $key) => Expr::and(...$this->keyConditions($command->table, $key)->getAll()), $keys);
+			$probe = new SelectBuilder($this->connection, $this->dialect, $command->table, columns: $probeColumns);
+			$probe->where(Expr::or(...$conditions))->limit(2);
+			$rows = $lock ? $probe->fetchAllForUpdate() : $probe->fetchAll();
+			if ($rows === []) {
+				throw $error;
+			}
+			if (count($rows) > 1) {
 				throw new UnsafeWriteException('Ambiguous INSERT conflict across unique keys.');
 			}
 		}
-		$query->where(Expr::and(...$this->keyConditions($command->table, $required)->getAll()));
+
+		$columns = in_array('*', $command->returning, true) ? ['*'] : ($command->returning ?: $probeColumns);
+		$query = $this->selectByKey($command->table, $columns, $this->keyConditions($command->table, $required))->limit(2);
 		$rows = $lock ? $query->fetchAllForUpdate() : $query->fetchAll();
-		if (count($rows) !== 1) {
+		if ($rows === []) {
 			throw $error;
 		}
+		if (count($rows) > 1 || ($columns !== ['*'] && array_diff($columns, array_keys($rows[0])) !== [])) {
+			throw new UnsafeWriteException('INSERT match requires one row with every requested column.');
+		}
 
-		return new WriteResult(0, rows: $rows, matchedRows: 1, recovered: true);
+		return new WriteResult(0, rows: $command->returning === [] ? [] : $rows, matchedRows: 1);
 	}
 
 	/** @param list<list<string>> $uniqueKeys */

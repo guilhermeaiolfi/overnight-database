@@ -13,6 +13,7 @@ use ON\Database\ConnectionInterface;
 use ON\Database\DatabaseFamily;
 use ON\Database\Exception\QueryExecutionException;
 use ON\Database\Exception\TransactionException;
+use ON\Database\Exception\UniqueConstraintViolation;
 use PDO;
 use PDOException;
 use PDOStatement;
@@ -297,12 +298,24 @@ final class PdoConnection implements ConnectionInterface
 
 			return $statement;
 		} catch (PDOException $e) {
-			throw new QueryExecutionException(
-				sprintf('SQL execution failed: %s [SQL: %s]', $e->getMessage(), $sql),
-				$sql,
-				$params,
-				$e,
-			);
+			$message = sprintf('SQL execution failed: %s [SQL: %s]', $e->getMessage(), $sql);
+			$detail = $e->errorInfo[2] ?? '';
+			if ($this->family === DatabaseFamily::Sqlite && ($e->errorInfo[1] ?? null) === 19
+				&& preg_match('/^UNIQUE constraint failed: ([^.]+)\.(.+)$/D', $detail, $parts)) {
+				$columns = explode(', ' . $parts[1] . '.', $parts[2]);
+
+				throw new UniqueConstraintViolation($message, $sql, $params, $e, $parts[1], $columns);
+			}
+			if ($this->family->isMySqlFamily() && ($e->errorInfo[1] ?? null) === 1062) {
+				preg_match("/ for key '([^'.]+)\\.[^']+'$/D", $detail, $parts);
+
+				throw new UniqueConstraintViolation($message, $sql, $params, $e, $parts[1] ?? null);
+			}
+			if ($this->family === DatabaseFamily::PostgreSQL && $e->getCode() === '23505') {
+				throw new UniqueConstraintViolation($message, $sql, $params, $e);
+			}
+
+			throw new QueryExecutionException($message, $sql, $params, $e);
 		}
 	}
 

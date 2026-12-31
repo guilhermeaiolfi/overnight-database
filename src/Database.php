@@ -94,7 +94,6 @@ final class Database
 	 *
 	 * @param list<list<string>> $uniqueKeys Declared, stable physical keys, primary key first.
 	 * @param bool $autoIncrement Whether lastInsertId() identifies a missing primary key.
-	 * @param list<string> $match Accept an existing row only if these columns agree, including a unique key.
 	 * @param ?string $sequence Named sequence for lastInsertId() when using the fallback.
 	 */
 	public function executeInsert(
@@ -102,9 +101,25 @@ final class Database
 		array $uniqueKeys,
 		bool $autoIncrement = false,
 		?string $sequence = null,
-		array $match = [],
 	): WriteResult {
-		return $this->writeExecutor->executeInsert($command, $uniqueKeys, $autoIncrement, $sequence, $match);
+		return $this->writeExecutor->executeInsert($command, $uniqueKeys, $autoIncrement, $sequence);
+	}
+
+	/**
+	 * Insert one row or match an existing row under database equality. Both paths
+	 * return only the requested projection. A match has zero affected rows and one matched row.
+	 *
+	 * @param list<list<string>> $uniqueKeys All stable physical unique keys, primary first.
+	 * @param list<string> $match Required non-null columns including a complete unique key.
+	 */
+	public function executeInsertOrMatch(
+		PersistenceCommand $command,
+		array $uniqueKeys,
+		array $match,
+		bool $autoIncrement = false,
+		?string $sequence = null,
+	): WriteResult {
+		return $this->writeExecutor->executeInsertOrMatch($command, $uniqueKeys, $match, $autoIncrement, $sequence);
 	}
 
 	/**

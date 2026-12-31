@@ -4,16 +4,19 @@ declare(strict_types=1);
 
 namespace Tests\ON\Database;
 
+use InvalidArgumentException;
 use ON\Database\ConnectionInterface;
 use ON\Database\Database;
 use ON\Database\DatabaseFamily;
 use ON\Database\Exception\QueryExecutionException;
 use ON\Database\Exception\UnsafeWriteException;
+use ON\Database\Exception\UniqueConstraintViolation;
 use ON\Database\Exception\UnsupportedOperationException;
 use ON\Database\Query\Expr;
 use ON\Database\Query\Write\PersistenceCommand;
 use PDO;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
 
@@ -38,10 +41,10 @@ final class IndividualInsertTest extends TestCase
 		$db->sql('CREATE TABLE links (a INTEGER, b INTEGER, PRIMARY KEY(a, b))');
 		$key = ['a', 'b'];
 		$cmd = PersistenceCommand::insert('links', ['a' => 2, 'b' => 4]);
-		self::assertFalse($db->executeInsert($cmd, [$key], match: $key)->recovered);
-		$existing = $db->executeInsert($cmd, [$key], match: $key);
-		self::assertTrue($existing->recovered);
-		self::assertSame($cmd->values, $existing->firstRow());
+		self::assertSame(1, $db->executeInsertOrMatch($cmd, [$key], $key)->affectedRows);
+		$existing = $db->executeInsertOrMatch($cmd, [$key], $key);
+		self::assertSame(1, $existing->matchedRows);
+		self::assertSame([], $existing->rows);
 		self::assertSame(0, $pdo->reads);
 		$this->expectException(QueryExecutionException::class);
 		$db->executeInsert($cmd, [$key]);
@@ -54,18 +57,116 @@ final class IndividualInsertTest extends TestCase
 		$db->sql("CREATE TABLE links (id INTEGER PRIMARY KEY, code TEXT COLLATE NOCASE UNIQUE, note TEXT, stamp TEXT DEFAULT 'now')");
 		$db->sql("INSERT INTO links VALUES (4, 'A', 'private', 'old'), (5, 'B', 'other', 'new')");
 		$keys = [['id'], ['code']];
-		$command = PersistenceCommand::insert('links', ['id' => 9, 'code' => 'a', 'note' => 'proposed'], ['id', 'stamp']);
-		$result = $db->executeInsert($command, $keys, match: ['code']);
-		self::assertTrue($result->recovered);
+		$command = PersistenceCommand::insert('links', ['id' => 9, 'code' => 'a', 'note' => 'proposed'], ['code', 'id', 'stamp']);
+		$result = $db->executeInsertOrMatch($command, $keys, ['code']);
+		self::assertSame(1, $result->matchedRows);
 		self::assertSame(['code' => 'A', 'id' => 4, 'stamp' => 'old'], $result->firstRow());
 		try {
-			$db->executeInsert(PersistenceCommand::insert('links', ['id' => 5, 'code' => 'C']), $keys, match: ['code']);
+			$db->executeInsertOrMatch(PersistenceCommand::insert('links', ['id' => 5, 'code' => 'C']), $keys, ['code']);
 			self::fail('Unrelated conflict accepted.');
 		} catch (QueryExecutionException) {
 			self::assertFalse($db->connection()->isInTransaction());
 		}
 		$this->expectException(UnsafeWriteException::class);
-		$db->executeInsert(PersistenceCommand::insert('links', ['id' => 5, 'code' => 'a']), $keys, match: ['code']);
+		$db->executeInsertOrMatch(PersistenceCommand::insert('links', ['id' => 5, 'code' => 'a']), $keys, ['code']);
+	}
+
+	public function testAnUnrelatedTriggerViolationCannotMatchAnExistingRow(): void
+	{
+		$db = Database::sqliteMemory();
+		$db->sql('CREATE TABLE links (id INTEGER PRIMARY KEY)');
+		$db->sql('CREATE TABLE audit (seq INTEGER PRIMARY KEY)');
+		$db->sql('INSERT INTO links VALUES (1)');
+		$db->sql('INSERT INTO audit VALUES (1)');
+		$db->sql('CREATE TRIGGER log BEFORE INSERT ON links BEGIN INSERT INTO audit VALUES (1); END');
+		$this->expectException(UniqueConstraintViolation::class);
+		$this->expectExceptionMessage('audit.seq');
+		$db->executeInsertOrMatch(PersistenceCommand::insert('links', ['id' => 1]), [['id']], ['id']);
+	}
+
+	public function testRequestedProjectionReadsStoredTypesOnBothPaths(): void
+	{
+		$db = Database::sqliteMemory();
+		$db->sql('CREATE TABLE links (a TEXT, b REAL, PRIMARY KEY (a, b))');
+		$command = PersistenceCommand::insert('links', ['a' => 2, 'b' => 4], ['a', 'b']);
+		foreach ([1, 0] as $affected) {
+			$result = $db->executeInsertOrMatch($command, [['a', 'b']], ['a', 'b']);
+			self::assertSame($affected, $result->affectedRows);
+			self::assertSame(['a' => '2', 'b' => 4.0], $result->firstRow());
+		}
+	}
+
+	#[TestWith(['default'])]
+	#[TestWith(['expression'])]
+	#[TestWith(['null'])]
+	#[TestWith(['infinite'])]
+	#[TestWith(['duplicate'])]
+	#[TestWith(['empty'])]
+	public function testMatchingRequiresAllKeysToBeVerifiable(string $case): void
+	{
+		$db = Database::sqliteMemory();
+		$values = ['code' => 'a'];
+		$keys = [['code'], ['token']];
+		switch ($case) {
+			case 'expression': $values['token'] = Expr::raw("'dup'"); break;
+			case 'null': $values['token'] = null; break;
+			case 'infinite': $values['token'] = INF; break;
+			case 'duplicate': $keys = [['code', 'code']]; break;
+			case 'empty': $keys = [['code'], []]; break;
+		}
+		$this->expectException(InvalidArgumentException::class);
+		$db->executeInsertOrMatch(PersistenceCommand::insert('docs', $values), $keys, ['code']);
+	}
+
+	#[TestWith([DatabaseFamily::MySQL])]
+	#[TestWith([DatabaseFamily::MariaDB])]
+	#[TestWith([DatabaseFamily::PostgreSQL])]
+	public function testMatchingLocksOnlyAfterRollingBackTheInsert(DatabaseFamily $family): void
+	{
+		$connection = $this->createMock(ConnectionInterface::class);
+		$connection->method('family')->willReturn($family);
+		$connection->method('isInTransaction')->willReturn(true);
+		$sequence = [];
+		$connection->expects(self::once())->method('transaction')->willReturnCallback(static function (callable $operation) use (&$sequence): mixed {
+			try {
+				return $operation();
+			} catch (UniqueConstraintViolation $e) {
+				$sequence[] = 'rollback';
+				throw $e;
+			}
+		});
+		$connection->expects(self::once())->method('execute')->willThrowException(new UniqueConstraintViolation('duplicate', 'INSERT'));
+		$connection->expects(self::once())->method('fetchAll')->willReturnCallback(static function (string $sql, array $params) use (&$sequence): array {
+			self::assertStringContainsString('LIMIT ? FOR UPDATE', $sql);
+			self::assertSame(['a', 2], $params);
+			$sequence[] = 'lock';
+
+			return [['code' => 'a']];
+		});
+		$command = PersistenceCommand::insert('items', ['code' => 'a']);
+		$result = (new Database($connection))->executeInsertOrMatch($command, [['code']], ['code']);
+		self::assertSame(1, $result->matchedRows);
+		self::assertSame([], $result->rows);
+		self::assertSame(['rollback', 'lock'], $sequence);
+	}
+
+	public function testSqlServerCannotSilentlyUseAnUnlockedMatch(): void
+	{
+		$connection = $this->createMock(ConnectionInterface::class);
+		$connection->method('family')->willReturn(DatabaseFamily::SqlServer);
+		$connection->expects(self::never())->method('transaction');
+		$this->expectException(UnsupportedOperationException::class);
+		(new Database($connection))->executeInsertOrMatch(PersistenceCommand::insert('items', ['id' => 1]), [['id']], ['id']);
+	}
+
+	public function testNonUniqueViolationPropagatesEvenWhenTheKeyExists(): void
+	{
+		$db = Database::sqliteMemory();
+		$db->sql('CREATE TABLE items (id INTEGER PRIMARY KEY, n INTEGER CHECK(n > 0))');
+		$db->sql('INSERT INTO items VALUES (1, 1)');
+		$this->expectException(QueryExecutionException::class);
+		$this->expectExceptionMessage('CHECK constraint failed');
+		$db->executeInsertOrMatch(PersistenceCommand::insert('items', ['id' => 1, 'n' => 0]), [['id']], ['id']);
 	}
 
 	public function testEmptyProjectionExecutesOneStatementWithoutLookingUpIdentity(): void

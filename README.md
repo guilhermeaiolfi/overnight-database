@@ -279,6 +279,21 @@ Quando o driver recupera a chave gerada por uma sequência nomeada, informe `seq
 - Havendo outros campos na projeção, a releitura por chave obtém os valores após os gatilhos imediatos, inclusive no SQLite com `RETURNING`. MySQL e MariaDB usam uma releitura `FOR UPDATE`. O SQL Server pode usar a chave fornecida ou `lastInsertId()` para evitar `OUTPUT` quando o banco restringe seu uso com gatilhos.
 - Um conflito ignorado pelo dialeto devolve zero linhas afetadas, `rows` vazio e `generatedId = null`. Se faltar uma chave confiável para o fallback, a operação é recusada assim que isso puder ser verificado. Se a releitura encontrar zero ou várias linhas, a escrita é revertida em tabelas transacionais. Operações com retorno usam transação própria ou savepoint em uma transação ativa.
 
+### Inserir ou confirmar uma linha existente
+
+Use `executeInsertOrMatch()` para garantir um vínculo sem sobrescrever dados já gravados. O INSERT comum continua estrito. Informe todas as chaves únicas físicas, começando pela primária. As colunas de comparação devem incluir pelo menos uma chave completa.
+
+```php
+$link = PersistenceCommand::insert('links', ['owner' => 1, 'target' => 2], ['id', 'created_at']);
+$result = $db->executeInsertOrMatch($link, [['id'], ['owner', 'target']], ['owner', 'target'], autoIncrement: true);
+```
+
+Uma inserção afeta uma linha. Se a linha já existe e a comparação no banco confirma os valores solicitados, `affectedRows` vale zero e `matchedRows` vale um. Nos dois casos, `rows` contém somente a projeção solicitada. Sem projeção, `rows` fica vazio. Solicite as próprias colunas de comparação se precisar da grafia ou dos tipos armazenados.
+
+Todas as chaves devem ter valores escalares finitos e não nulos, exceto a identidade autoincrementada omitida. Chaves que apontam para linhas diferentes impedem a operação. O contrato exige chaves declaradas e estáveis. Não use esta operação com gatilhos que alteram essas chaves ou geram violações de unicidade em outras tabelas. Alguns drivers não identificam a tabela de origem do erro.
+
+A operação exige transações e savepoints. SQLite pode confirmar uma chave exata sem releitura quando não há projeção. MySQL, MariaDB e PostgreSQL usam leitura com bloqueio. No MariaDB com `innodb_snapshot_isolation` ativo, ou no PostgreSQL com isolamento de snapshot, uma inserção concorrente pode causar erro em vez de uma confirmação. Se a linha sumir ou não estiver visível, o erro é propagado. A operação recusa SQL Server porque o caminho atual não garante o bloqueio necessário.
+
 ### UPDATE por chave e releitura do estado final
 
 Em uma transação ativa, `Database::executeUpdateByKey($command, $key, $postConditions)` acrescenta a chave aos filtros do `PersistenceCommand::update()` e executa a escrita. Passe um mapa não vazio de colunas físicas para valores escalares já convertidos e compatíveis com os tipos das colunas. A chave deve ser única na tabela e manter a identidade durante a operação. Atribuições diretas a colunas da chave são recusadas. Um resultado com mais de uma linha lança `UnsafeWriteException`. Deixe a exceção encerrar a transação para reverter eventuais alterações quando o mecanismo oferecer rollback.
@@ -410,20 +425,3 @@ Veja [DESIGN_DECISIONS.md](DESIGN_DECISIONS.md) para a separação entre decisõ
 ## Licença
 
 MIT. Partes autocontidas de `DatabaseFamily`, `ConnectionInterface`, `PdoConnection`, `ConditionList`, `TagSet`, `StorageType`, `SchemaNaming` e builders de schema foram adaptadas de `guilhermeaiolfi/overnight-data` (licença MIT).
-
-### Matching an existing row on insert
-
-Ordinary inserts are strict. For a unique link, pass physical match columns to
-`executeInsert` along with the table's declared unique keys. The match must
-include a complete unique key. Request any generated identity or stored attributes
-in the same projection for both paths.
-
-```php
-$link = PersistenceCommand::insert('links', ['owner' => 1, 'target' => 2], ['id', 'created_at']);
-$result = $db->executeInsert($link, [['id'], ['owner', 'target']], autoIncrement: true, match: ['owner', 'target']);
-```
-
-When `$result->recovered` is true, `firstRow()` contains the stored match columns
-and requested values. A conflicting row that fails the match, multiple matching
-identities, and other constraint violations fail the write. The connection must
-support transactions and savepoints.

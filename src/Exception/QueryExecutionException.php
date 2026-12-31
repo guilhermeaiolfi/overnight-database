@@ -7,7 +7,7 @@ namespace ON\Database\Exception;
 use RuntimeException;
 use Throwable;
 
-final class QueryExecutionException extends RuntimeException implements DatabaseException
+class QueryExecutionException extends RuntimeException implements DatabaseException
 {
 	/**
 	 * @param list<mixed> $parameters

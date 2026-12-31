@@ -59,7 +59,7 @@ Se o callback ou o commit lançar e a reversão for confirmada, `transaction()` 
 
 Um resultado indeterminado em um savepoint impede o commit da transação externa gerenciada pela mesma conexão, mesmo que o callback externo capture a exceção. Se o chamador abriu a transação diretamente no PDO, cabe a ele encerrá-la com segurança. Em MySQL/MariaDB, o `SchemaBuilder` lança `SchemaException` antes de emitir DDL quando `isInTransaction() === true` para evitar commits implícitos.
 
-O método `DatabaseFamily::is()` compara os bancos indicados de forma exata. Use `$family->is(DatabaseFamily::MySQL)` para MySQL e `$family->is(DatabaseFamily::MySQL, DatabaseFamily::MariaDB)` quando a regra valer para ambos. O método `isMySqlFamily()` está obsoleto.
+O método `DatabaseFamily::is()` compara os bancos indicados de forma exata. Use `$family->is(DatabaseFamily::MySQL)` para MySQL e `$family->is(DatabaseFamily::MySQL, DatabaseFamily::MariaDB)` quando a regra valer para ambos.
 
 Os drivers PDO traduzem violações de unicidade reconhecidas em `UniqueConstraintViolation`, uma subclasse de `QueryExecutionException`. A exceção preserva o SQL, os parâmetros e o erro original em `getPrevious()`.
 

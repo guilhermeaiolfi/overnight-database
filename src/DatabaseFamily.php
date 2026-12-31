@@ -38,10 +38,4 @@ enum DatabaseFamily: string
 	{
 		return $this === $family || in_array($this, $others, true);
 	}
-
-	/** @deprecated Use is(self::MySQL, self::MariaDB). */
-	public function isMySqlFamily(): bool
-	{
-		return $this->is(self::MySQL, self::MariaDB);
-	}
 }

@@ -63,6 +63,16 @@ O método `DatabaseFamily::is()` compara os bancos indicados de forma exata. Use
 
 Os drivers PDO traduzem violações de unicidade reconhecidas em `UniqueConstraintViolation`, uma subclasse de `QueryExecutionException`. A exceção preserva o SQL, os parâmetros e o erro original em `getPrevious()`.
 
+Consulte os recursos SQL pelo dialeto com `supports(Capability $capability)`. A versão do servidor e as opções da conexão podem alterar a resposta.
+
+```php
+use ON\Database\Sql\Dialect\Capability;
+
+$dialect = $db->dialect();
+$canLock = $dialect->supports(Capability::SelectForUpdate);
+$canReturn = $dialect->supports(Capability::InsertReturning);
+```
+
 Para conferir os valores de uma escrita dentro da transação, use `$db->dialect()->getWriteReadback()->fetch($query)`. O dialeto escolhe a leitura apropriada. MySQL e MariaDB precisam de uma leitura com bloqueio para evitar um snapshot anterior. O PostgreSQL aceita `FOR UPDATE`, mas não exige esse bloqueio para conferir a própria escrita. A confirmação de uma linha concorrente após um INSERT duplicado exige um tratamento separado.
 
 ### Consultas e mutações em tabela física

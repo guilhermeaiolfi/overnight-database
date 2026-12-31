@@ -21,6 +21,7 @@ use ON\Database\Query\Write\WriteIdentity;
 use ON\Database\Query\Write\WriteOperation;
 use ON\Database\Query\Write\WriteResult;
 use ON\Database\Schema\SchemaNaming;
+use ON\Database\Sql\Dialect\Capability;
 use ON\Database\Sql\Dialect\DialectFactory;
 use ON\Database\Sql\Dialect\DialectInterface;
 
@@ -71,7 +72,7 @@ final readonly class SqlWriteExecutor
 			throw new InvalidArgumentException('Match columns require non-null finite scalar values.');
 		}
 		$family = $this->dialect->family();
-		if ($family !== DatabaseFamily::Sqlite && ! $this->dialect->supportsSelectForUpdate()) {
+		if ($family !== DatabaseFamily::Sqlite && ! $this->dialect->supports(Capability::SelectForUpdate)) {
 			throw new UnsupportedOperationException('Insert matching requires transactional conflict detection and locking reads.');
 		}
 		// A failed strict insert must roll back to its savepoint before a locking read.
@@ -100,7 +101,7 @@ final readonly class SqlWriteExecutor
 		if ($error->table !== null && ! $this->sameColumn($error->table, $table)) {
 			throw $error;
 		}
-		$lock = $this->dialect->supportsSelectForUpdate();
+		$lock = $this->dialect->supports(Capability::SelectForUpdate);
 		// Only an exact SQLite diagnostic proves existence without a read.
 		// Another unique index may have failed first, so otherwise check the requested tuple.
 		if (! $lock && $command->returning === [] && $error->table !== null
@@ -135,7 +136,7 @@ final readonly class SqlWriteExecutor
 			? $primary->columns[0] : null;
 		$lastId = $generated !== null && $primary->autoIncrement;
 		// Prefer a known key on SQL Server, where triggers can prohibit OUTPUT.
-		$native = $this->dialect->supportsInsertReturning() && ! ($this->dialect->usesOutputClause() && $key !== null);
+		$native = $this->dialect->supports(Capability::InsertReturning) && ! ($this->dialect->usesOutputClause() && $key !== null);
 		if ($identity === null || (! $native && $key === null && ! $lastId)) {
 			$identity = $this->identities->alternate($table, $values)
 				?? throw new UnsupportedOperationException('INSERT RETURNING requires a stable unique key for readback.');
@@ -199,7 +200,7 @@ final readonly class SqlWriteExecutor
 			return $this->executeStatement($command);
 		}
 
-		if ($command->operation === WriteOperation::DELETE && $this->dialect->supportsDeleteReturning()) {
+		if ($command->operation === WriteOperation::DELETE && $this->dialect->supports(Capability::DeleteReturning)) {
 			$write = $this->executeStatement($command);
 
 			return new WriteResult($write->affectedRows, rows: $write->rows, matchedRows: $write->affectedRows);
@@ -295,9 +296,9 @@ final readonly class SqlWriteExecutor
 			throw new InvalidArgumentException('A DELETE by key requires a DELETE command, a non-empty key and a returning projection.');
 		}
 
-		$native = $this->dialect->supportsDeleteReturning();
+		$native = $this->dialect->supports(Capability::DeleteReturning);
 		if (! $native) {
-			if (! $this->dialect->supportsSelectForUpdate()) {
+			if (! $this->dialect->supports(Capability::SelectForUpdate)) {
 				throw new UnsupportedOperationException('DELETE by key requires DELETE RETURNING or SELECT FOR UPDATE.');
 			}
 			$this->validateRepeatableFilters($command);

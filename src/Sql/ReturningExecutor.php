@@ -22,6 +22,7 @@ use ON\Database\Query\Write\WriteOperation;
 use ON\Database\Query\Write\WriteReadback;
 use ON\Database\Query\Write\WriteResult;
 use ON\Database\Schema\SchemaNaming;
+use ON\Database\Sql\Dialect\Capability;
 use ON\Database\Sql\Dialect\DialectInterface;
 
 /** @internal Set-based UPDATE readback and locked DELETE preimages. */
@@ -65,7 +66,7 @@ final readonly class ReturningExecutor
 			if ($this->dialect->getWriteReadback() === WriteReadback::Locked) {
 				return $this->lockedWrite($command);
 			}
-			if ($command->operation !== WriteOperation::UPDATE || ! $this->dialect->supportsUpdateReturning()) {
+			if ($command->operation !== WriteOperation::UPDATE || ! $this->dialect->supports(Capability::UpdateReturning)) {
 				throw new UnsupportedOperationException('Cannot capture affected keys on this dialect.');
 			}
 

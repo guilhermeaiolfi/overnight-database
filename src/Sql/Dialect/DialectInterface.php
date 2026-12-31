@@ -25,15 +25,7 @@ interface DialectInterface
 	/** Verification reads may require locks even when RETURNING syntax is available. */
 	public function getWriteReadback(): WriteReadback;
 
-	public function supportsSelectForUpdate(): bool;
-
-	public function supportsInsertReturning(): bool;
-
-	public function supportsUpdateReturning(): bool;
-
-	public function supportsDeleteReturning(): bool;
-
-	public function supportsOnConflictDoNothing(): bool;
+	public function supports(Capability $capability): bool;
 
 	public function usesOutputClause(): bool;
 

@@ -15,11 +15,6 @@ abstract class AbstractDialect implements DialectInterface
 		return WriteReadback::Standard;
 	}
 
-	public function supportsSelectForUpdate(): bool
-	{
-		return false;
-	}
-
 	public function quoteQualified(string ...$identifiers): string
 	{
 		return implode('.', array_map($this->quoteIdentifier(...), $identifiers));

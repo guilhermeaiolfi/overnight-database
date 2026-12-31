@@ -26,24 +26,14 @@ final class SqliteDialect extends AbstractDialect
 		return '"' . str_replace('"', '""', $identifier) . '"';
 	}
 
-	public function supportsInsertReturning(): bool
+	public function supports(Capability $capability): bool
 	{
-		return $this->insertReturning;
-	}
-
-	public function supportsUpdateReturning(): bool
-	{
-		return $this->writeReturning;
-	}
-
-	public function supportsDeleteReturning(): bool
-	{
-		return $this->writeReturning;
-	}
-
-	public function supportsOnConflictDoNothing(): bool
-	{
-		return true;
+		return match ($capability) {
+			Capability::SelectForUpdate => false,
+			Capability::InsertReturning => $this->insertReturning,
+			Capability::UpdateReturning, Capability::DeleteReturning => $this->writeReturning,
+			Capability::OnConflictDoNothing => true,
+		};
 	}
 
 	public function compileStorageType(StorageType $type): string

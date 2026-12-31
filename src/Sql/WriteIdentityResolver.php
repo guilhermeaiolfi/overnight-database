@@ -9,6 +9,7 @@ use ON\Database\DatabaseFamily;
 use ON\Database\Exception\UnsupportedOperationException;
 use ON\Database\Query\Write\WriteIdentity;
 use ON\Database\Schema\SchemaNaming;
+use ON\Database\Sql\Dialect\Capability;
 use ON\Database\Sql\Dialect\DialectInterface;
 
 /** @internal Discover physical keys once per database, loading alternate indexes only on demand. */
@@ -60,7 +61,7 @@ final class WriteIdentityResolver
 			}
 			ksort($keys);
 			$columns = array_column($keys, 'name');
-			if (! $this->dialect->supportsInsertReturning() && count($keys) === 1
+			if (! $this->dialect->supports(Capability::InsertReturning) && count($keys) === 1
 				&& strtoupper($keys[1]['type']) === 'INTEGER'
 			) {
 				// WITHOUT ROWID and INTEGER PRIMARY KEY DESC have a separate PK index.

@@ -42,24 +42,13 @@ final class SqlServerDialect extends AbstractDialect
 		return SqlFragment::withParameters(implode(' ', $parts), $params);
 	}
 
-	public function supportsInsertReturning(): bool
+	public function supports(Capability $capability): bool
 	{
-		return $this->insertReturning;
-	}
-
-	public function supportsUpdateReturning(): bool
-	{
-		return true;
-	}
-
-	public function supportsDeleteReturning(): bool
-	{
-		return true;
-	}
-
-	public function supportsOnConflictDoNothing(): bool
-	{
-		return false;
+		return match ($capability) {
+			Capability::SelectForUpdate, Capability::OnConflictDoNothing => false,
+			Capability::InsertReturning => $this->insertReturning,
+			Capability::UpdateReturning, Capability::DeleteReturning => true,
+		};
 	}
 
 	public function usesOutputClause(): bool

@@ -18,6 +18,7 @@ use ON\Database\Query\Expr;
 use ON\Database\Query\Write\PersistenceCommand;
 use ON\Database\Schema\Builder\TableBlueprint;
 use ON\Database\Schema\ForeignKeyAction;
+use ON\Database\Sql\Dialect\Capability;
 use PDO;
 use PDOException;
 use PDOStatement;
@@ -337,7 +338,7 @@ final class MySqlIntegrationTest extends TestCase
 	{
 		self::assertNotNull($this->db);
 		$other = $this->db;
-		if ($other->dialect()->supportsDeleteReturning()) {
+		if ($other->dialect()->supports(Capability::DeleteReturning)) {
 			self::markTestSkipped('Requires the locking DELETE fallback.');
 		}
 		$this->tablesToCleanup[] = 'images';
@@ -570,7 +571,7 @@ final class MySqlIntegrationTest extends TestCase
 	{
 		self::assertNotNull($this->db);
 		$db = $this->db;
-		if ($db->dialect()->supportsInsertReturning() || $db->dialect()->supportsDeleteReturning()) {
+		if ($db->dialect()->supports(Capability::InsertReturning) || $db->dialect()->supports(Capability::DeleteReturning)) {
 			self::markTestSkipped('Requires a server without native INSERT and DELETE RETURNING.');
 		}
 		$this->tablesToCleanup[] = 'individual_notes';

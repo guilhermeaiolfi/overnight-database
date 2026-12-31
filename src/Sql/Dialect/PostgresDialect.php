@@ -16,11 +16,6 @@ final class PostgresDialect extends AbstractDialect
 		return DatabaseFamily::PostgreSQL;
 	}
 
-	public function supportsSelectForUpdate(): bool
-	{
-		return true;
-	}
-
 	public function quoteIdentifier(string $identifier): string
 	{
 		return '"' . str_replace('"', '""', $identifier) . '"';
@@ -48,24 +43,15 @@ final class PostgresDialect extends AbstractDialect
 		return SqlFragment::withParameters(implode(' ', $parts), $params);
 	}
 
-	public function supportsInsertReturning(): bool
+	public function supports(Capability $capability): bool
 	{
-		return true;
-	}
-
-	public function supportsUpdateReturning(): bool
-	{
-		return true;
-	}
-
-	public function supportsDeleteReturning(): bool
-	{
-		return true;
-	}
-
-	public function supportsOnConflictDoNothing(): bool
-	{
-		return true;
+		return match ($capability) {
+			Capability::SelectForUpdate,
+			Capability::InsertReturning,
+			Capability::UpdateReturning,
+			Capability::DeleteReturning,
+			Capability::OnConflictDoNothing => true,
+		};
 	}
 
 	public function compileStorageType(StorageType $type): string

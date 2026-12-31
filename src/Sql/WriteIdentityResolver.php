@@ -112,7 +112,7 @@ final class WriteIdentityResolver
 	{
 		$indexes = $this->alternates[$table] ??= $this->readAlternates($table);
 		foreach ($indexes as $identity) {
-			if ($identity->getValues($values) !== null) {
+			if ($identity->getValues($values, $this->dialect) !== null) {
 				return $identity;
 			}
 		}

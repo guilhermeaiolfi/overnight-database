@@ -16,6 +16,9 @@ interface DialectInterface
 {
 	public function family(): DatabaseFamily;
 
+	/** @param array<string, mixed> $row */
+	public function findColumn(array $row, string $column): ?string;
+
 	public function quoteIdentifier(string $identifier): string;
 
 	public function quoteQualified(string ...$identifiers): string;

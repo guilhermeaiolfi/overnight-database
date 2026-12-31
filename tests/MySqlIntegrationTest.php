@@ -73,12 +73,25 @@ final class MySqlIntegrationTest extends TestCase
 		$this->tablesToCleanup = [];
 	}
 
+	public function testExplicitIdWithDifferentCasingIsNeverTreatedAsGenerated(): void
+	{
+		self::assertNotNull($this->db);
+		$this->tablesToCleanup[] = 'notes';
+		$name = $this->config->tablePrefix . 'notes';
+		$this->db->sql("CREATE TABLE $name (ID INT AUTO_INCREMENT PRIMARY KEY, title VARCHAR(50)) ENGINE=InnoDB");
+		$this->db->insert(PersistenceCommand::insert('notes', ['title' => 'first']));
+		$command = PersistenceCommand::insert('notes', ['id' => 99, 'title' => 'second'], ['ID', 'title']);
+		$result = $this->db->insert($command);
+		self::assertSame(['ID' => 99, 'title' => 'second'], $result->firstRow());
+		self::assertNull($result->generatedId);
+	}
+
 	public function testInsertDiscoversAnAlternateCompositeKeyForADefaultPrimaryKey(): void
 	{
 		self::assertNotNull($this->db);
 		$this->tablesToCleanup[] = 'alternate_notes';
 		$name = $this->config->tablePrefix . 'alternate_notes';
-		$this->db->sql("CREATE TABLE $name (note_key VARCHAR(12) PRIMARY KEY DEFAULT '0042', tenant INT, slug VARCHAR(20), UNIQUE(tenant, slug)) ENGINE=InnoDB");
+		$this->db->sql("CREATE TABLE $name (note_key VARCHAR(12) PRIMARY KEY DEFAULT '0042', Tenant INT, Slug VARCHAR(20), UNIQUE(Tenant, Slug)) ENGINE=InnoDB");
 		$command = PersistenceCommand::insert('alternate_notes', ['tenant' => 1, 'slug' => 'first'], ['note_key']);
 		self::assertSame(['note_key' => '0042'], $this->db->insert($command)->firstRow());
 	}

@@ -95,13 +95,42 @@ final class IndividualInsertTest extends TestCase
 	{
 		$db = Database::sqliteMemory();
 		$db->sql('CREATE TABLE Links (Owner INTEGER, Target INTEGER, note TEXT, PRIMARY KEY(Owner, Target))');
-		$db->sql("INSERT INTO Links VALUES (2, 4, 'stored')");
 		$key = ['target', 'owner'];
 		$values = ['target' => 4, 'owner' => 2];
+		$insert = PersistenceCommand::insert('links', $values + ['note' => 'stored'], ['note']);
+		self::assertSame(['note' => 'stored'], $db->insertOrMatch($insert, $key)->firstRow());
 		$command = PersistenceCommand::insert('links', $values);
 		self::assertSame(1, $db->insertOrMatch($command, $key)->matchedRows);
 		$projected = PersistenceCommand::insert('links', $values, ['note']);
 		self::assertSame(['note' => 'stored'], $db->insertOrMatch($projected, $key)->firstRow());
+	}
+
+	#[DataProvider('returningModes')]
+	public function testExplicitKeyUsesThePhysicalColumnSpellingForReadback(bool $native): void
+	{
+		$db = Database::fromPdo(new PDO('sqlite::memory:'), insertReturning: $native);
+		$db->sql('CREATE TABLE Notes (NoteKey TEXT PRIMARY KEY, title TEXT)');
+		$command = PersistenceCommand::insert('Notes', ['notekey' => 'a'], ['notekey', 'TITLE']);
+		$result = $db->insert($command);
+		self::assertNull($result->generatedId);
+		self::assertSame(['NoteKey' => 'a', 'title' => null], $result->firstRow());
+		self::assertSame($result->firstRow(), $db->insertOrMatch($command, ['NoteKey'])->firstRow());
+	}
+
+	public function testSuppressedInsertRollsBackTriggerEffectsInsideCallerTransaction(): void
+	{
+		$db = Database::sqliteMemory();
+		$db->sql('CREATE TABLE links (id INTEGER PRIMARY KEY)');
+		$db->sql('CREATE TABLE audit (seq INTEGER PRIMARY KEY)');
+		$db->sql('CREATE TRIGGER skip BEFORE INSERT ON links BEGIN INSERT INTO audit VALUES (1); SELECT RAISE(IGNORE); END');
+		$db->transaction(static function () use ($db): void {
+			try {
+				$db->insertOrMatch(PersistenceCommand::insert('links', ['id' => 1]), ['id']);
+				self::fail('A suppressed INSERT cannot establish membership.');
+			} catch (UnsafeWriteException) {
+				self::assertSame([], $db->fetchAll('SELECT * FROM audit'));
+			}
+		});
 	}
 
 	public function testAnUnrelatedTriggerViolationCannotMatchAnExistingRow(): void
@@ -216,6 +245,15 @@ final class IndividualInsertTest extends TestCase
 		self::assertSame(1, $result->matchedRows);
 		self::assertSame([], $result->rows);
 		self::assertSame(['rollback', 'lock'], $sequence);
+	}
+
+	public function testPostgresMatchRequiresTheExactQuotedColumn(): void
+	{
+		$connection = $this->createMock(ConnectionInterface::class);
+		$connection->method('family')->willReturn(DatabaseFamily::PostgreSQL);
+		$connection->expects(self::never())->method('transaction');
+		$this->expectException(InvalidArgumentException::class);
+		(new Database($connection))->insertOrMatch(PersistenceCommand::insert('notes', ['id' => 1]), ['ID']);
 	}
 
 	public function testSqlServerCannotSilentlyUseAnUnlockedMatch(): void

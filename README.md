@@ -410,3 +410,20 @@ Veja [DESIGN_DECISIONS.md](DESIGN_DECISIONS.md) para a separação entre decisõ
 ## Licença
 
 MIT. Partes autocontidas de `DatabaseFamily`, `ConnectionInterface`, `PdoConnection`, `ConditionList`, `TagSet`, `StorageType`, `SchemaNaming` e builders de schema foram adaptadas de `guilhermeaiolfi/overnight-data` (licença MIT).
+
+### Matching an existing row on insert
+
+Ordinary inserts are strict. For a unique link, pass physical match columns to
+`executeInsert` along with the table's declared unique keys. The match must
+include a complete unique key. Request any generated identity or stored attributes
+in the same projection for both paths.
+
+```php
+$link = PersistenceCommand::insert('links', ['owner' => 1, 'target' => 2], ['id', 'created_at']);
+$result = $db->executeInsert($link, [['id'], ['owner', 'target']], autoIncrement: true, match: ['owner', 'target']);
+```
+
+When `$result->recovered` is true, `firstRow()` contains the stored match columns
+and requested values. A conflicting row that fails the match, multiple matching
+identities, and other constraint violations fail the write. The connection must
+support transactions and savepoints.

@@ -15,6 +15,7 @@ final readonly class WriteResult
 		public int|string|null $generatedId = null,
 		public array $rows = [],
 		public ?int $matchedRows = null,
+		public bool $recovered = false,
 	) {
 	}
 

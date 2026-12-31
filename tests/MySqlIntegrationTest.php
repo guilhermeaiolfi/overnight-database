@@ -71,6 +71,26 @@ final class MySqlIntegrationTest extends TestCase
 		$this->tablesToCleanup = [];
 	}
 
+	public function testMatchingInsertSeesConcurrentCommitAfterSnapshotRead(): void
+	{
+		self::assertNotNull($this->db);
+		$db = $this->db;
+		$this->tablesToCleanup[] = 'links';
+		$name = $this->config->tablePrefix . 'links';
+		$db->sql("CREATE TABLE $name (id INT AUTO_INCREMENT PRIMARY KEY, owner_id INT, target_id INT, note VARCHAR(20), UNIQUE(owner_id, target_id)) ENGINE=InnoDB");
+		$second = Database::connect($this->config);
+		$match = ['owner_id', 'target_id'];
+		$command = PersistenceCommand::insert('links', ['owner_id' => 1, 'target_id' => 2, 'note' => 'proposal'], ['id']);
+		$db->transaction(static function () use ($db, $second, $command, $match, $name): void {
+			self::assertSame([], $db->table('links')->select('id')->fetchAll());
+			$second->sql("INSERT INTO $name VALUES (42, 1, 2, 'winner')");
+			$result = $db->executeInsert($command, [['id'], $match], autoIncrement: true, match: $match);
+			self::assertTrue($result->recovered);
+			self::assertSame(['owner_id' => 1, 'target_id' => 2, 'id' => 42], $result->firstRow());
+		});
+		self::assertSame([['note' => 'winner']], $db->table('links')->select('note')->fetchAll());
+	}
+
 	public function testOrdinaryReturningUsesDiscoveredKeysAndPreservesScopes(): void
 	{
 		self::assertNotNull($this->db);

@@ -7,6 +7,7 @@ namespace Tests\ON\Database;
 use ON\Database\ConnectionInterface;
 use ON\Database\Database;
 use ON\Database\DatabaseFamily;
+use ON\Database\Exception\QueryExecutionException;
 use ON\Database\Exception\UnsafeWriteException;
 use ON\Database\Exception\UnsupportedOperationException;
 use ON\Database\Query\Expr;
@@ -18,6 +19,55 @@ use RuntimeException;
 
 final class IndividualInsertTest extends TestCase
 {
+	public function testCompositeMembershipNeedsNoReadAndStrictInsertsStillFail(): void
+	{
+		$pdo = new class ('sqlite::memory:') extends PDO {
+			public int $reads = 0;
+
+			/** @param array<int, mixed> $options */
+			public function prepare(string $query, array $options = []): \PDOStatement|false
+			{
+				if (str_starts_with($query, 'SELECT')) {
+					$this->reads++;
+				}
+
+				return parent::prepare($query, $options);
+			}
+		};
+		$db = Database::fromPdo($pdo);
+		$db->sql('CREATE TABLE links (a INTEGER, b INTEGER, PRIMARY KEY(a, b))');
+		$key = ['a', 'b'];
+		$cmd = PersistenceCommand::insert('links', ['a' => 2, 'b' => 4]);
+		self::assertFalse($db->executeInsert($cmd, [$key], match: $key)->recovered);
+		$existing = $db->executeInsert($cmd, [$key], match: $key);
+		self::assertTrue($existing->recovered);
+		self::assertSame($cmd->values, $existing->firstRow());
+		self::assertSame(0, $pdo->reads);
+		$this->expectException(QueryExecutionException::class);
+		$db->executeInsert($cmd, [$key]);
+	}
+
+	#[DataProvider('returningModes')]
+	public function testMatchUsesStoredValuesAndRejectsUnrelatedAndAmbiguousKeys(bool $native): void
+	{
+		$db = Database::fromPdo(new PDO('sqlite::memory:'), insertReturning: $native);
+		$db->sql("CREATE TABLE links (id INTEGER PRIMARY KEY, code TEXT COLLATE NOCASE UNIQUE, note TEXT, stamp TEXT DEFAULT 'now')");
+		$db->sql("INSERT INTO links VALUES (4, 'A', 'private', 'old'), (5, 'B', 'other', 'new')");
+		$keys = [['id'], ['code']];
+		$command = PersistenceCommand::insert('links', ['id' => 9, 'code' => 'a', 'note' => 'proposed'], ['id', 'stamp']);
+		$result = $db->executeInsert($command, $keys, match: ['code']);
+		self::assertTrue($result->recovered);
+		self::assertSame(['code' => 'A', 'id' => 4, 'stamp' => 'old'], $result->firstRow());
+		try {
+			$db->executeInsert(PersistenceCommand::insert('links', ['id' => 5, 'code' => 'C']), $keys, match: ['code']);
+			self::fail('Unrelated conflict accepted.');
+		} catch (QueryExecutionException) {
+			self::assertFalse($db->connection()->isInTransaction());
+		}
+		$this->expectException(UnsafeWriteException::class);
+		$db->executeInsert(PersistenceCommand::insert('links', ['id' => 5, 'code' => 'a']), $keys, match: ['code']);
+	}
+
 	public function testEmptyProjectionExecutesOneStatementWithoutLookingUpIdentity(): void
 	{
 		$connection = $this->createMock(ConnectionInterface::class);

@@ -7,6 +7,7 @@ namespace ON\Database\Sql;
 use InvalidArgumentException;
 use ON\Database\ConnectionInterface;
 use ON\Database\DatabaseFamily;
+use ON\Database\Exception\QueryExecutionException;
 use ON\Database\Exception\UnsafeWriteException;
 use ON\Database\Exception\UnsupportedOperationException;
 use ON\Database\Pdo\PdoConnection;
@@ -22,6 +23,7 @@ use ON\Database\Query\Write\WriteResult;
 use ON\Database\Schema\SchemaNaming;
 use ON\Database\Sql\Dialect\DialectFactory;
 use ON\Database\Sql\Dialect\DialectInterface;
+use PDOException;
 
 /**
  * Single concrete write executor for INSERT, UPDATE, and DELETE commands.
@@ -39,14 +41,97 @@ final readonly class SqlWriteExecutor
 		$this->compiler = new SqlWriteCompiler($this->dialect, $connection->tablePrefix());
 	}
 
-	/** @param list<list<string>> $uniqueKeys */
+	/**
+	 * @param list<list<string>> $uniqueKeys
+	 * @param list<string> $match
+	 */
 	public function executeInsert(
 		PersistenceCommand $command,
 		array $uniqueKeys,
 		bool $autoIncrement = false,
 		?string $sequence = null,
+		array $match = [],
 	): WriteResult {
-		return $this->insertReturning($command, $uniqueKeys, $autoIncrement, $sequence);
+		if ($match === []) {
+			return $this->insertReturning($command, $uniqueKeys, $autoIncrement, $sequence);
+		}
+		$required = array_intersect_key($command->values, array_flip($match));
+		if ($command->conflictColumns !== null || count($required) !== count($match)
+			|| count(array_filter($required, 'is_scalar')) !== count($required)
+			|| $this->findInsertKey($uniqueKeys, $required) === []) {
+			throw new InvalidArgumentException('Insert matching requires a complete unique key and non-null scalar values.');
+		}
+
+		// Attempt the strict write first. Roll back just that statement before reading
+		// a concurrent winner, including on PostgreSQL where a violation aborts the scope.
+		return $this->connection->transaction(function () use ($command, $uniqueKeys, $autoIncrement, $sequence, $required): WriteResult {
+			try {
+				$write = $this->connection->transaction(fn () => $this->insertReturning($command, $uniqueKeys, $autoIncrement, $sequence));
+			} catch (QueryExecutionException $error) {
+				$cause = $error->getPrevious();
+				$family = $this->dialect->family();
+				$duplicate = $cause instanceof PDOException && match ($family) {
+					DatabaseFamily::Sqlite => str_contains($cause->getMessage(), 'UNIQUE constraint failed:'),
+					DatabaseFamily::PostgreSQL => $cause->getCode() === '23505',
+					DatabaseFamily::MySQL, DatabaseFamily::MariaDB => ($cause->errorInfo[1] ?? null) === 1062,
+					DatabaseFamily::SqlServer => in_array($cause->errorInfo[1] ?? null, [2601, 2627], true),
+					default => false,
+				};
+				if (! $duplicate) {
+					throw $error;
+				}
+
+				return $this->existingInsert($command, $uniqueKeys, $required, $error);
+			}
+			if ($write->affectedRows !== 1) {
+				throw new UnsafeWriteException('The INSERT did not establish a row.');
+			}
+
+			return $write;
+		});
+	}
+
+	/**
+	 * @param list<list<string>> $uniqueKeys
+	 * @param array<string, scalar> $required
+	 */
+	private function existingInsert(PersistenceCommand $command, array $uniqueKeys, array $required, QueryExecutionException $error): WriteResult
+	{
+		$family = $this->dialect->family();
+		// SQLite keeps the write lock. Its diagnostic names the exact conflicting
+		// columns, so an integral membership key needs no extra read.
+		if ($family === DatabaseFamily::Sqlite && $command->returning === [] && count($uniqueKeys) === 1
+			&& count($uniqueKeys[0]) === count($required) && count(array_filter($required, 'is_int')) === count($required)) {
+			$table = SchemaNaming::tableName(SchemaNaming::qualifyTable($command->table, $this->connection->tablePrefix()));
+			$columns = array_map(static fn (string $name): string => $table . '.' . $name, $uniqueKeys[0]);
+			if (str_ends_with($error->getPrevious()?->getMessage() ?? '', 'UNIQUE constraint failed: ' . implode(', ', $columns))) {
+				return new WriteResult(0, rows: [$required], matchedRows: 1, recovered: true);
+			}
+		}
+
+		$keys = [];
+		foreach ($uniqueKeys as $columns) {
+			$key = $this->findInsertKey([$columns], $command->values);
+			if ($key !== []) {
+				$keys[] = Expr::and(...$this->keyConditions($command->table, $key)->getAll());
+			}
+		}
+		$columns = in_array('*', $command->returning, true) ? ['*'] : array_values(array_unique([...array_keys($required), ...$command->returning]));
+		$query = new SelectBuilder($this->connection, $this->dialect, $command->table, columns: $columns);
+		$lock = $family->isMySqlFamily() || $family === DatabaseFamily::PostgreSQL;
+		if (count($keys) > 1) {
+			$probe = $query->copy()->where(Expr::or(...$keys));
+			if (count($lock ? $probe->fetchAllForUpdate() : $probe->fetchAll()) > 1) {
+				throw new UnsafeWriteException('Ambiguous INSERT conflict across unique keys.');
+			}
+		}
+		$query->where(Expr::and(...$this->keyConditions($command->table, $required)->getAll()));
+		$rows = $lock ? $query->fetchAllForUpdate() : $query->fetchAll();
+		if (count($rows) !== 1) {
+			throw $error;
+		}
+
+		return new WriteResult(0, rows: $rows, matchedRows: 1, recovered: true);
 	}
 
 	/** @param list<list<string>> $uniqueKeys */
